@@ -83,6 +83,57 @@
     if (el) el.hidden = true;
   }
 
+  function infoTip(text) {
+    return `<span class="info-tip" tabindex="0" data-tip="${escapeHtml(text)}" aria-label="${escapeHtml(text)}">?</span>`;
+  }
+
+  function applyTheme(theme) {
+    const t = theme === "dark" ? "dark" : "light";
+    document.documentElement.dataset.theme = t;
+    const btn = document.getElementById("roundtableThemeBtn");
+    if (btn) btn.textContent = t === "dark" ? "Light" : "Dark";
+    try { localStorage.setItem("rt_ui_theme", t); } catch (_) {}
+  }
+
+  function bindTooltips() {
+    const tip = document.createElement("div");
+    tip.className = "hub-tooltip";
+    tip.setAttribute("role", "tooltip");
+    tip.hidden = true;
+    document.body.appendChild(tip);
+
+    let anchor = null;
+    function show(el) {
+      const text = el.getAttribute("data-tip");
+      if (!text) return;
+      tip.textContent = text;
+      tip.hidden = false;
+      const r = el.getBoundingClientRect();
+      const pad = 8;
+      const top = r.top >= tip.offsetHeight + 16 ? r.top - tip.offsetHeight - 8 : r.bottom + 8;
+      const left = Math.max(pad, Math.min(window.innerWidth - tip.offsetWidth - pad, r.left + r.width / 2 - tip.offsetWidth / 2));
+      tip.style.top = Math.round(top) + "px";
+      tip.style.left = Math.round(left) + "px";
+    }
+    function hide() { anchor = null; tip.hidden = true; }
+
+    document.addEventListener("pointerover", e => {
+      const el = e.target.closest?.(".info-tip");
+      if (el) { anchor = el; show(el); }
+    });
+    document.addEventListener("pointerout", e => {
+      if (anchor && e.target.closest?.(".info-tip") === anchor && e.relatedTarget?.closest?.(".info-tip") !== anchor) hide();
+    });
+    document.addEventListener("focusin", e => {
+      const el = e.target.closest?.(".info-tip");
+      if (el) { anchor = el; show(el); }
+    });
+    document.addEventListener("focusout", e => {
+      if (anchor && e.target.closest?.(".info-tip") === anchor) hide();
+    });
+    window.addEventListener("scroll", hide, true);
+  }
+
   const ICONS = {
     antigravity: `<svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5L14 13.5H10.8L8 7.7L5.2 13.5H2L8 1.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="8" cy="11.2" r="1.2" fill="currentColor"/></svg>`,
     codex: `<svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.8" y="2.2" width="12.4" height="11.6" rx="2.2" stroke="currentColor" stroke-width="1.4"/><path d="M4.8 6L7.3 8L4.8 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.6 10.2H11.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
@@ -94,6 +145,17 @@
   }
 
   function bindGlobalUi() {
+    let savedTheme = "light";
+    try { savedTheme = localStorage.getItem("rt_ui_theme") || "light"; } catch (_) {}
+    applyTheme(savedTheme);
+
+    document.getElementById("roundtableThemeBtn")?.addEventListener("click", () => {
+      applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+    });
+    document.getElementById("roundtableHelpBtn")?.addEventListener("click", () => {
+      openModal("roundtableHelpModal");
+    });
+
     document.querySelectorAll("[data-close-modal]").forEach(btn => {
       btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
     });
@@ -109,11 +171,13 @@
         });
       }
     });
+    bindTooltips();
   }
 
   window.Hub = {
     state,
     icons: ICONS,
+    infoTip,
     escapeHtml,
     fmtTok,
     fmtUsd,

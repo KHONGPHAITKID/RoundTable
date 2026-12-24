@@ -51,6 +51,7 @@ class RoundtableUiTests(unittest.TestCase):
                 {"id": "skeptic", "status": "CONVERGED", "model": "claude-opus-4-7", "proposal": "Use Plan A"},
             ],
         }), encoding="utf-8")
+        (rt_dir / "transcript.md").write_text("# Transcript\n\nAll agreed on Plan A.\n", encoding="utf-8")
 
         # Codex seat: cached_input_tokens must NOT be double-counted into total
         cx_dir = rt_dir / "seats" / "auditor" / "a1"
@@ -127,8 +128,9 @@ class RoundtableUiTests(unittest.TestCase):
         try:
             base = f"http://127.0.0.1:{port}"
             for path, needle in [
-                ("/", b"Council Trace"),
-                ("/ui/theme.css", b"council-matrix"),
+                ("/", b"Roundtable Trace"),
+                ("/", b"roundtableHelpModal"),
+                ("/ui/theme.css", b"rt-mode-bar"),
                 ("/ui/hub_shim.js", b"window.Hub"),
                 ("/ui/council.js", b"/api/council/sessions"),
             ]:
@@ -143,6 +145,7 @@ class RoundtableUiTests(unittest.TestCase):
             with urlopen(f"{base}/api/council/session?id=rt:{self.rt_id}") as resp:
                 det = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(det["title"], "UI Smoke Debate")
+                self.assertIn("All agreed on Plan A", det["transcript"])
 
             # Valid same-origin POST note
             req = Request(

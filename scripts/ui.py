@@ -1022,8 +1022,15 @@ def load_roundtable(rt_dir: Path, include_content: bool) -> dict | None:
         "participants": participants,
     }
     if include_content:
+        trans_text, trans_trunc = (
+            read_text_bounded(rt_dir / "transcript.md", MAX_TEXT_BYTES)
+            if (rt_dir / "transcript.md").is_file()
+            else ("", False)
+        )
         obj.update({
             "problem": spec.get("problem") or "",
+            "transcript": trans_text,
+            "transcript_truncated": trans_trunc,
             "activity_stream": activity_stream,
             "activity_total": activity_total,
             "activity_truncated": activity_truncated,

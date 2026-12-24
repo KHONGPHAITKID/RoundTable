@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Roundtable &amp; Council Trace</title>
+  <title>Roundtable Trace</title>
   <link rel="stylesheet" href="/ui/theme.css">
 </head>
 <body>
@@ -12,28 +12,30 @@
     <header class="topbar">
       <div class="topbar-inner">
         <div class="brand">
-          <h1 class="view-title">Council Trace</h1>
-          <span class="ws-pill is-personal">Roundtable</span>
+          <h1 class="view-title">Roundtable Trace</h1>
+          <span class="ws-pill is-personal">Local Viewer</span>
           <span class="brand-status" id="statusTxt">Loading sessions…</span>
         </div>
 
         <div class="toolbar-actions">
           <div class="view-controls" data-view-controls="council">
-            <div class="tabs" role="tablist" aria-label="Filter council session type" id="councilFilterTabs">
+            <div class="tabs" role="tablist" aria-label="Filter session type" id="councilFilterTabs">
               <button role="tab" aria-selected="true" data-council-filter="all">All</button>
-              <button role="tab" aria-selected="false" data-council-filter="roundtable">Roundtable</button>
-              <button role="tab" aria-selected="false" data-council-filter="council">Council</button>
+              <button role="tab" aria-selected="false" data-council-filter="roundtable">Debates</button>
+              <button role="tab" aria-selected="false" data-council-filter="council">Reviews</button>
             </div>
-            <label class="switch-wrap" title="Show only sessions with running agents">
+            <label class="switch-wrap" title="Show only debates that are currently running">
               <input type="checkbox" id="councilLiveOnlyToggle">
               <span class="switch-track"></span>
               <span>Live only</span>
             </label>
-            <label class="switch-wrap" title="Poll every 3s for updates">
+            <label class="switch-wrap" title="Automatically check for updates every 3 seconds">
               <input type="checkbox" id="councilLiveToggle" checked>
               <span class="switch-track"></span>
               <span>Auto-refresh</span>
             </label>
+            <button class="btn-secondary btn-sm" id="roundtableThemeBtn" title="Switch light or dark theme">Dark</button>
+            <button class="btn-secondary btn-sm" id="roundtableHelpBtn" title="How to start and read debates">? Guide</button>
             <button class="btn-secondary" id="councilRailToggleBtn" title="Show or hide session list">Sessions</button>
             <button class="btn-primary" id="councilRefreshBtn">Refresh</button>
           </div>
@@ -47,7 +49,7 @@
         <div class="council-layout" id="councilLayout">
           <aside class="section council-sidebar" id="councilSidebar">
             <div class="council-side-head">
-              <input class="search-input" id="councilSearch" placeholder="Search room, topic, role…" style="width:100%;">
+              <input class="search-input" id="councilSearch" placeholder="Search topic, role, model…" style="width:100%;">
               <span class="sec-meta mono" id="councilListMeta">0 sessions</span>
             </div>
             <div class="council-session-list" id="councilSessionList">
@@ -56,7 +58,7 @@
           </aside>
 
           <section class="council-main" id="councilDetail">
-            <div class="section empty-state">Select a council or roundtable session on the left to inspect positions and tool traces.</div>
+            <div class="section empty-state">Loading your latest debate…</div>
           </section>
         </div>
       </div>
@@ -78,6 +80,39 @@
     </div>
     <div class="modal-body" style="padding:20px 28px;">
       <div id="councilExpandBody" class="council-reader-measure"></div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="roundtableHelpModal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-label="Beginner Guide" style="max-width:660px;">
+    <div class="modal-head">
+      <h3>How Roundtable Works</h3>
+      <button class="btn-secondary btn-sm" data-close-modal="roundtableHelpModal">Close</button>
+    </div>
+    <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;font-size:13px;line-height:1.55;">
+      <div>
+        <b>1. Start a new debate</b> in your coding assistant:
+        <ul style="margin:6px 0 0;padding-left:20px;">
+          <li><b>Codex:</b> <code>$roundtable Review this auth change</code></li>
+          <li><b>Antigravity / Claude Code:</b> <code>/roundtable Review this auth change</code></li>
+        </ul>
+      </div>
+      <div>
+        <b>2. What happens inside each round:</b>
+        <ul style="margin:6px 0 0;padding-left:20px;">
+          <li><b>Round 1 (Blind):</b> Every AI role analyzes the problem independently so nobody copies anyone else.</li>
+          <li><b>Rounds 2+:</b> Agents read each other's anonymous answers, challenge flaws, and update their recommendation until they reach agreement (<b>Agreed</b>) or ask you to decide (<b>Needs You</b>).</li>
+        </ul>
+      </div>
+      <div>
+        <b>3. Reading this page:</b>
+        <ul style="margin:6px 0 0;padding-left:20px;">
+          <li><b>Summary:</b> Best place to start — shows the final verdict, shared plan, and each agent's takeaway in plain English.</li>
+          <li><b>Round-by-Round Matrix:</b> Detailed table of every round, tool call, token count, and cost.</li>
+          <li><b>Full Transcript:</b> Complete debate log ready to read, copy, or download as Markdown.</li>
+        </ul>
+      </div>
     </div>
   </div>
 </div>
