@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Offline tests for roundtable's standalone Council & Roundtable Trace UI."""
+
+from __future__ import annotations
+
+from http.server import ThreadingHTTPServer
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS_DIR))
+import ui  # noqa: E402
+
+
+class RoundtableUiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="rt-ui-test-"))
+        self.home = self.tmp / ".council"
+        (self.home / "roundtables").mkdir(parents=True)
+        (self.home / "rooms").mkdir(parents=True)
+
+        # Build a realistic roundtable fixture with codex + claude (2 rounds)
+        self.rt_id = "20261224-150000-ui-smoke-ab12"
+        rt_dir = self.home / "roundtables" / self.rt_id
+        rt_dir.mkdir()
+        (rt_dir / "spec.json").write_text(json.dumps({
+            "topic": "UI Smoke Debate",
+            "problem": "Verify token math, Claude delta cost, and HTTP API.",
+            "cwd": "/tmp/fake-repo",
+            "host": "codex",
+            "max_rounds": 4,
+            "effective_room": "ui-smoke-room",
+            "seats": [
+                {"id": "auditor", "role": "Auditor", "provider": "codex", "mandate": "Audit"},
+                {"id": "skeptic", "role": "Skeptic", "provider": "claude", "mandate": "Challenge"},
+            ],
+        }), encoding="utf-8")
+        (rt_dir / "result.json").write_text(json.dumps({
+            "outcome": "converged",
+            "degraded": False,
+            "rounds_completed": 2,
+            "seats": [
+                {"id": "auditor", "status": "CONVERGED", "model": "gpt-6.3-astra", "proposal": "Use Plan A"},
+                {"id": "skeptic", "status": "CONVERGED", "model": "claude-opus-4-7", "proposal": "Use Plan A"},
+            ],
+        }), encoding="utf-8")
+
+        # Codex seat: cached_input_tokens must NOT be double-counted into total
+        cx_dir = rt_dir / "seats" / "auditor" / "a1"
+        cx_dir.mkdir(parents=True)
+        (cx_dir / "meta.json").write_text(json.dumps({
+            "seat": "codex",
+            "model": "gpt-6.3-astra",
+            "rounds": [
+                {"round": 1, "ok": True, "seconds": 12.0, "usage": {"input_tokens": 1000, "cached_input_tokens": 800, "output_tokens": 100}},
+                {"round": 2, "ok": True, "seconds": 8.0, "usage": {"input_tokens": 1200, "cached_input_tokens": 1000, "output_tokens": 50}},
+            ],
+        }), encoding="utf-8")
+        (cx_dir / "r1-brief.md").write_text("# R1 Brief\n", encoding="utf-8")
+        (cx_dir / "r1-answer.md").write_text("PROPOSAL: Use Plan A\nSTATUS: OPEN\n", encoding="utf-8")
+        (cx_dir / "r1-events.jsonl").write_text(
+            json.dumps({"type": "item.completed", "item": {"id": "1", "type": "command_execution", "command": "/bin/bash -lc 'git status'", "exit_code": 0}}) + "\n",
+            encoding="utf-8",
+        )
+        (cx_dir / "r2-brief.md").write_text("# R2 Brief\n", encoding="utf-8")
+        (cx_dir / "r2-answer.md").write_text("PROPOSAL: Use Plan A\nSTATUS: CONVERGED\n", encoding="utf-8")
+
+        # Claude seat: cumulative total_cost_usd (1.00 then 1.40 -> delta 1.00 + 0.40 = 1.40)
+        cl_dir = rt_dir / "seats" / "skeptic" / "a1"
+        cl_dir.mkdir(parents=True)
+        (cl_dir / "meta.json").write_text(json.dumps({
+            "seat": "claude",
+            "model": "claude-opus-4-7",
+            "rounds": [
+                {"round": 1, "ok": True, "seconds": 20.0, "usage": {"input_tokens": 500, "cache_read_input_tokens": 200, "output_tokens": 100, "cost_usd": 1.00}},
+                {"round": 2, "ok": True, "seconds": 15.0, "usage": {"input_tokens": 600, "cache_read_input_tokens": 300, "output_tokens": 100, "cost_usd": 1.40}},
+            ],
+        }), encoding="utf-8")
+        (cl_dir / "r1-brief.md").write_text("# R1 Claude\n", encoding="utf-8")
+        (cl_dir / "r1-answer.md").write_text("PROPOSAL: Use Plan A\nSTATUS: OPEN\n", encoding="utf-8")
+        (cl_dir / "r2-brief.md").write_text("# R2 Claude\n", encoding="utf-8")
+        (cl_dir / "r2-answer.md").write_text("PROPOSAL: Use Plan A\nSTATUS: CONVERGED\n", encoding="utf-8")
+
+        # Owned room must be deduplicated when listing
+        owned_room = self.home / "rooms" / "ui-smoke-room"
+        owned_room.mkdir()
+        (owned_room / "room.json").write_text(json.dumps({"name": "ui-smoke-room"}), encoding="utf-8")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_01_list_detail_tokens_and_claude_cost_delta(self) -> None:
+        lst = ui.list_council_sessions(self.home)
+        self.assertEqual(len(lst["sessions"]), 1)
+        s = lst["sessions"][0]
+        self.assertEqual(s["id"], f"rt:{self.rt_id}")
+        # Codex total = (1000+100)+(1200+50) = 2350; Claude total = (500+200+100)+(600+300+100) = 1800 -> 4150
+        self.assertEqual(s["tokens"]["total"], 4150)
+        self.assertAlmostEqual(s["cost_usd"], 1.40, places=4)
+
+        detail = ui.get_council_session(self.home, f"rt:{self.rt_id}")
+        self.assertEqual(len(detail["participants"]), 2)
+        cx_p = detail["participants"][0]
+        self.assertEqual(cx_p["tokens"]["total"], 2350)
+        self.assertEqual(cx_p["rounds"][0]["steps"][0]["text"], "git status")
+        cl_p = detail["participants"][1]
+        self.assertAlmostEqual(cl_p["rounds"][0]["cost_usd"], 1.00, places=4)
+        self.assertAlmostEqual(cl_p["rounds"][1]["cost_usd"], 0.40, places=4)
+
+        with self.assertRaises(ValueError):
+            ui.get_council_session(self.home, "rt:../escape")
+
+    def test_02_http_server_assets_api_and_csrf_guard(self) -> None:
+        port_holder = [0]
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ui.make_handler(self.home, port_holder))
+        port = server.server_address[1]
+        port_holder[0] = port
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            for path, needle in [
+                ("/", b"Council Trace"),
+                ("/ui/theme.css", b"council-matrix"),
+                ("/ui/hub_shim.js", b"window.Hub"),
+                ("/ui/council.js", b"/api/council/sessions"),
+            ]:
+                with urlopen(base + path) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn(needle, resp.read())
+
+            with urlopen(base + "/api/council/sessions") as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(data["kpis"]["total_sessions"], 1)
+
+            with urlopen(f"{base}/api/council/session?id=rt:{self.rt_id}") as resp:
+                det = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(det["title"], "UI Smoke Debate")
+
+            # Valid same-origin POST note
+            req = Request(
+                base + "/api/council/note",
+                data=json.dumps({"id": f"rt:{self.rt_id}", "text": "Check cache TTL"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Origin": base},
+                method="POST",
+            )
+            with urlopen(req) as resp:
+                out = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(out["ok"])
+                self.assertTrue((self.home / "rooms" / "ui-smoke-room" / "inbox" / out["name"]).is_file())
+
+            # Cross-origin POST rejected with 403
+            bad_req = Request(
+                base + "/api/council/note",
+                data=json.dumps({"id": f"rt:{self.rt_id}", "text": "evil"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+                method="POST",
+            )
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(bad_req)
+            self.assertEqual(ctx.exception.code, 403)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

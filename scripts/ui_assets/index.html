@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Roundtable &amp; Council Trace</title>
+  <link rel="stylesheet" href="/ui/theme.css">
+</head>
+<body>
+<div class="hub-shell">
+  <div class="hub-main-col">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <h1 class="view-title">Council Trace</h1>
+          <span class="ws-pill is-personal">Roundtable</span>
+          <span class="brand-status" id="statusTxt">Loading sessions…</span>
+        </div>
+
+        <div class="toolbar-actions">
+          <div class="view-controls" data-view-controls="council">
+            <div class="tabs" role="tablist" aria-label="Filter council session type" id="councilFilterTabs">
+              <button role="tab" aria-selected="true" data-council-filter="all">All</button>
+              <button role="tab" aria-selected="false" data-council-filter="roundtable">Roundtable</button>
+              <button role="tab" aria-selected="false" data-council-filter="council">Council</button>
+            </div>
+            <label class="switch-wrap" title="Show only sessions with running agents">
+              <input type="checkbox" id="councilLiveOnlyToggle">
+              <span class="switch-track"></span>
+              <span>Live only</span>
+            </label>
+            <label class="switch-wrap" title="Poll every 3s for updates">
+              <input type="checkbox" id="councilLiveToggle" checked>
+              <span class="switch-track"></span>
+              <span>Auto-refresh</span>
+            </label>
+            <button class="btn-secondary" id="councilRailToggleBtn" title="Show or hide session list">Sessions</button>
+            <button class="btn-primary" id="councilRefreshBtn">Refresh</button>
+          </div>
+        </div>
+      </div>
+      <div class="top-progress"><div class="top-progress-bar"></div></div>
+    </header>
+
+    <main>
+      <div class="tab-panel" id="view-council">
+        <div class="council-layout" id="councilLayout">
+          <aside class="section council-sidebar" id="councilSidebar">
+            <div class="council-side-head">
+              <input class="search-input" id="councilSearch" placeholder="Search room, topic, role…" style="width:100%;">
+              <span class="sec-meta mono" id="councilListMeta">0 sessions</span>
+            </div>
+            <div class="council-session-list" id="councilSessionList">
+              <div class="empty-state">Loading sessions…</div>
+            </div>
+          </aside>
+
+          <section class="council-main" id="councilDetail">
+            <div class="section empty-state">Select a council or roundtable session on the left to inspect positions and tool traces.</div>
+          </section>
+        </div>
+      </div>
+    </main>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="councilExpandModal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-label="Full-Width Document Reader" style="max-width:960px;width:96vw;">
+    <div class="modal-head">
+      <div style="min-width:0;">
+        <h3 id="councilExpandTitle" style="margin:0;font-size:15px;">Document</h3>
+        <div class="sec-meta mono" id="councilExpandMeta"></div>
+      </div>
+      <div style="display:flex;gap:8px;flex-shrink:0;">
+        <button class="btn-secondary btn-sm" id="councilExpandCopyBtn">Copy</button>
+        <button class="btn-secondary btn-sm" data-close-modal="councilExpandModal">Close</button>
+      </div>
+    </div>
+    <div class="modal-body" style="padding:20px 28px;">
+      <div id="councilExpandBody" class="council-reader-measure"></div>
+    </div>
+  </div>
+</div>
+
+<div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+<script src="/ui/hub_shim.js"></script>
+<script src="/ui/council.js"></script>
+</body>
+</html>
