@@ -20,7 +20,7 @@ Pass JSON via `--spec -` (stdin recommended so specs never touch `/tmp`).
   "context_files": ["/abs/path/to/file.py"],
   "extra_context": "Optional git SHA, diffs, logs, or pasted text",
   "host": "gemini",
-  "max_rounds": 4,
+  "max_rounds": 5,
   "timeout": 600,
   "max_cost_usd": null,
   "max_tokens": null,
@@ -61,6 +61,8 @@ Pass JSON via `--spec -` (stdin recommended so specs never touch `/tmp`).
 ```
 
 ## Presets & Doctor CLI
+
+- `max_rounds`: integer `1..15` (default `5`; debates stop early once unanimous convergence is reached).
 
 - List presets & suggested role templates:
   `python3 SCRIPTS/roundtable.py --presets`

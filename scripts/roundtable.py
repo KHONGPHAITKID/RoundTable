@@ -199,6 +199,8 @@ PROVIDER_ALIASES = {
     "anthropic": "claude",
 }
 MODES = {"repo", "docs", "general"}
+DEFAULT_MAX_ROUNDS = 5
+MAX_ALLOWED_ROUNDS = 15
 VALID_STATUSES = {"CONVERGED", "OPEN", "NEED_USER"}
 CLAUDE_ENV_ALLOWLIST = (
     "ANTHROPIC_API_KEY",
@@ -710,13 +712,13 @@ def validate_spec(
     if host not in PROVIDERS:
         host = "gemini"
 
-    raw_rounds = max_rounds_override if max_rounds_override is not None else spec.get("max_rounds", 4)
+    raw_rounds = max_rounds_override if max_rounds_override is not None else spec.get("max_rounds", DEFAULT_MAX_ROUNDS)
     try:
         max_rounds = int(raw_rounds)
     except (TypeError, ValueError) as exc:
         raise RoundtableError(f"invalid max_rounds: {raw_rounds}") from exc
-    if max_rounds < 1 or max_rounds > 8:
-        raise RoundtableError(f"max_rounds must be between 1 and 8 (got {max_rounds})")
+    if max_rounds < 1 or max_rounds > MAX_ALLOWED_ROUNDS:
+        raise RoundtableError(f"max_rounds must be between 1 and {MAX_ALLOWED_ROUNDS} (got {max_rounds})")
 
     raw_timeout = timeout_override if timeout_override is not None else spec.get("timeout", 600)
     try:
@@ -2595,7 +2597,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--note", action="append", default=[], help="Optional user guidance note to inject on --continue.")
     ap.add_argument("--ask-script", help="Override path to council's ask.py script.")
     ap.add_argument("--out-dir", help="Override output session directory (must be non-existent or empty).")
-    ap.add_argument("--max-rounds", type=int, help="Override max debate rounds (1..8).")
+    ap.add_argument("--max-rounds", type=int, help=f"Override max debate rounds (1..{MAX_ALLOWED_ROUNDS}; default {DEFAULT_MAX_ROUNDS}).")
     ap.add_argument("--timeout", type=int, help="Override per-seat timeout in seconds.")
     ap.add_argument("--max-cost-usd", type=float, help="Optional metered USD circuit breaker across rounds.")
     ap.add_argument("--max-tokens", type=int, help="Optional total non-cache token circuit breaker (input+output).")
@@ -2712,11 +2714,11 @@ def main(argv: list[str] | None = None) -> int:
                             raise RoundtableError(f"timeout must be >= 10 seconds (got {args.timeout})")
                         spec_obj["timeout"] = args.timeout
                     if args.max_rounds is not None:
-                        if args.max_rounds < 1 or args.max_rounds > 8:
-                            raise RoundtableError(f"max_rounds must be between 1 and 8 (got {args.max_rounds})")
+                        if args.max_rounds < 1 or args.max_rounds > MAX_ALLOWED_ROUNDS:
+                            raise RoundtableError(f"max_rounds must be between 1 and {MAX_ALLOWED_ROUNDS} (got {args.max_rounds})")
                         spec_obj["max_rounds"] = args.max_rounds
                     elif st_blob["history"] and len(st_blob["history"]) >= spec_obj["max_rounds"]:
-                        spec_obj["max_rounds"] = min(8, len(st_blob["history"]) + 2)
+                        spec_obj["max_rounds"] = min(MAX_ALLOWED_ROUNDS, len(st_blob["history"]) + 2)
                     if args.max_cost_usd is not None:
                         spec_obj["max_cost_usd"] = _parse_optional_float(args.max_cost_usd, "max_cost_usd")
                     if args.max_tokens is not None:

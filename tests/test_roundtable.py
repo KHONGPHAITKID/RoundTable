@@ -1786,6 +1786,27 @@ class RoundtableTests(unittest.TestCase):
         rej = json.loads((out_dir / "context" / "evidence_rejections.json").read_text(encoding="utf-8"))
         self.assertTrue(any(r.get("reason") == "protected_verifier_path" for r in rej))
 
+    def test_32_default_5_and_up_to_15_max_rounds_with_early_convergence(self) -> None:
+        base_seats = [{"provider": "codex"}, {"provider": "gemini"}]
+        v_default = roundtable.validate_spec({"problem": "Default rounds", "cwd": str(self.cwd), "seats": base_seats}, None, None)
+        self.assertEqual(v_default["max_rounds"], 5)
+
+        v_15 = roundtable.validate_spec({"problem": "Max rounds 15", "cwd": str(self.cwd), "max_rounds": 15, "seats": base_seats}, None, None)
+        self.assertEqual(v_15["max_rounds"], 15)
+
+        with self.assertRaises(roundtable.RoundtableError):
+            roundtable.validate_spec({"problem": "Too many", "cwd": str(self.cwd), "max_rounds": 16, "seats": base_seats}, None, None)
+
+        _, res, _ = self._run_cli(
+            "converge",
+            {"topic": "Early converge under 15", "problem": "Stop on convergence before cap.", "cwd": str(self.cwd), "max_rounds": 15, "seats": base_seats},
+            out_dir=self.tmp / "out-r15",
+            check_rc=0,
+        )
+        self.assertEqual(res["outcome"], "converged")
+        self.assertEqual(res["max_rounds"], 15)
+        self.assertEqual(res["rounds_completed"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

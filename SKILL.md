@@ -17,9 +17,11 @@ Skip only sub-steps already answered explicitly by the user; ask missing sub-ste
    Offer presets (e.g., `1 Gemini + 1 Codex + 1 Claude`, `2 Gemini + 2 Codex + 2 Claude`, `2 Codex + 1 Gemini`, `3x Codex`, `1 Gemini + 1 Codex`) or custom counts.
 2. **1b. Model (and optional effort) per seat (`#1..#N`):**
    Never lock fixed models per provider. Offer each CLI's default (`null`) or per-seat overrides (run `agy models` if the user wants to browse Antigravity models). *(Combine 1a+1b only if a preset count was chosen upfront.)*
-3. **1c. Roles & role-to-seat permutation (ASK LAST):**
+3. **1c. Roles & role-to-seat permutation (ASK LAST among seat choices):**
    Only after seats `#1..#N` (provider + model) are locked, ask which **N roles** to use and how to assign them across `#1..#N`. *(Info hint only: `codex` has read-only shell/git, `claude` has Read/Glob/Grep, `gemini` has exact-path `read_file`.)* Disclose shared blind spots if any provider holds >1 seat.
-4. **1d. Invisible Verify Agent (optional, off by default):**
+4. **1d. Max rounds (`5` default, up to `15`):**
+   Ask how many rounds to allow (`5` default, `1–15`; debate stops early as soon as unanimous convergence, stall, or user decision triggers).
+5. **1e. Invisible Verify Agent (optional, off by default):**
    Ask whether to enable an **invisible per-round Verify Agent** (`off` by default, or `on` with a chosen provider/model; CLI `--verify-agent --verify-provider <p>`). Observe-only: runs after each round to detect cheating, fabrication, prompt injection, or coercion/provocation without real debate, writes incident docs (`verifier/incidents.md` + `~/.council/verifier-incidents.md`), and is completely hidden and access-blocked from all council seats.
 
 ## Step 2 — Preflight & prepare spec

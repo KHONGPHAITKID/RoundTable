@@ -845,7 +845,7 @@ def load_roundtable(rt_dir: Path, include_content: bool) -> dict | None:
 
     topic = spec.get("topic") or dir_name
     effective_room = spec.get("effective_room") or result.get("effective_room") or spec.get("room") or slugify(dir_name)
-    max_rounds = int(spec.get("max_rounds") or 4)
+    max_rounds = int(spec.get("max_rounds") or 5)
     outcome = str(result.get("outcome") or "running")
     degraded = bool(result.get("degraded"))
     dropped_seats = result.get("dropped_seats") if isinstance(result.get("dropped_seats"), list) else []
