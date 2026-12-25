@@ -70,6 +70,7 @@ from rt_state import (  # noqa: E402
     render_report,
     resolve_seat_execution_profile,
     round_fingerprint as _round_fingerprint,
+    select_candidate_proposal,
     select_sleeping_seats,
 )
 
@@ -930,6 +931,7 @@ def build_followup_brief(
     missed_history: list[dict] | None = None,
     drift_warnings: list[str] | None = None,
     candidate_proposal: str | None = None,
+    candidate_is_exact: bool = True,
 ) -> str:
     parts = [
         f"# Roundtable — Round {round_num} of {spec['max_rounds']}: {spec['topic']}",
@@ -971,15 +973,26 @@ def build_followup_brief(
             round_lines = _render_peer_entry(other["role"], other["id"], r, is_dropped=(other["id"] not in active_ids))
             parts.extend(round_lines)
 
-    ratify_note = (
-        f"\n- **Final ratification check:** candidate proposal is `{candidate_proposal}`; verify every clause and reproduce verbatim if agreeing."
-        if ratification_required and candidate_proposal
-        else (
-            "\n- **Final ratification check:** verify every clause of the candidate solution before returning `CONVERGED`."
-            if ratification_required
-            else ""
-        )
+    safe_cand = (
+        neutralize_fence_markers(candidate_proposal).replace("`", "'").replace("\n", " ").strip()
+        if candidate_proposal
+        else ""
     )
+    if safe_cand and ratification_required and candidate_is_exact:
+        ratify_note = (
+            f"\n- **Final ratification check:** candidate proposal is `{safe_cand}`; "
+            "verify every clause and reproduce verbatim if agreeing."
+        )
+    elif safe_cand:
+        ratify_note = (
+            "\n- **Canonical candidate `PROPOSAL:`** (seats are close or converging — verify every clause; "
+            "if you agree, **copy this exact text verbatim onto your `PROPOSAL:` line** before marking "
+            f"`CONVERGED`; if any clause must change, stay `OPEN` and specify the exact edit): `{safe_cand}`"
+        )
+    elif ratification_required:
+        ratify_note = "\n- **Final ratification check:** verify every clause of the candidate solution before returning `CONVERGED`."
+    else:
+        ratify_note = ""
     parts += [
         "## Instructions for This Round",
         "- Address the strongest peer objections and update `CONCESSIONS:` / `OBJECTIONS:` / `EVIDENCE:` cleanly.",
@@ -1881,12 +1894,12 @@ def run_roundtable(
             round_results: dict[str, dict] = {}
             ratification_needed = bool(sleeping_ids) or (round_num == spec["max_rounds"] and round_num >= 2)
             phase = "r1" if round_num == 1 else ("ratify" if round_num == spec["max_rounds"] else "debate")
-            cand_props = [
-                str((prev_round_results.get(s["id"]) or {}).get("proposal") or "").strip()
-                for s in spec["seats"]
-                if s["id"] in active_ids and (prev_round_results.get(s["id"]) or {}).get("proposal")
-            ]
-            cand_prop_hint = cand_props[0] if cand_props and len(set(cand_props)) == 1 else None
+            cand_prop_hint, cand_prop_exact = select_candidate_proposal(
+                spec["seats"],
+                prev_round_results,
+                active_ids,
+                require_consensus_hint=ratification_needed,
+            )
 
             for seat in spec["seats"]:
                 sid = seat["id"]
@@ -1944,6 +1957,7 @@ def run_roundtable(
                         missed_history=missed_hist,
                         drift_warnings=drift_warnings if round_num == start_round else None,
                         candidate_proposal=cand_prop_hint,
+                        candidate_is_exact=cand_prop_exact,
                     )
                     run_dir = st["run_dir"]
                     resume = True
@@ -1963,6 +1977,7 @@ def run_roundtable(
                         ratification_required=ratification_needed,
                         drift_warnings=drift_warnings if round_num == start_round else None,
                         candidate_proposal=cand_prop_hint,
+                        candidate_is_exact=cand_prop_exact,
                     )
                     run_dir = seats_root / sid / f"a{st['attempt']}"
                     resume = False

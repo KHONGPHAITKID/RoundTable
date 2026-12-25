@@ -551,6 +551,78 @@ def analyze_proposals(final_seats: list[dict]) -> dict:
     }
 
 
+def select_candidate_proposal(
+    seats: list[dict],
+    prev_round_results: dict[str, dict],
+    active_ids: set[str],
+    *,
+    require_consensus_hint: bool = False,
+) -> tuple[str | None, bool]:
+    """Pick a canonical candidate PROPOSAL hint when active seats agree or enter ratification.
+
+    Returns (proposal_text, is_exact_match). When all active seats already produced
+    the same normalized proposal, returns (text, True). Otherwise, if seats are entering
+    ratification, any seat marked CONVERGED, or active proposals are aligned, returns the
+    plurality/most-central proposal with is_exact_match=False so peers can copy it verbatim.
+    """
+    entries: list[tuple[int, str, str, str]] = []
+    for idx, s in enumerate(seats):
+        sid = s["id"]
+        if sid not in active_ids:
+            continue
+        r = prev_round_results.get(sid) or {}
+        if not r.get("ok"):
+            continue
+        prop = str(r.get("proposal") or "").strip()
+        if prop:
+            entries.append((idx, str(r.get("status") or ""), prop, _norm_prop_key(prop)))
+    if not entries:
+        return None, False
+
+    norms = [e[3] for e in entries]
+    all_active_answered = len(entries) == len(active_ids)
+    if all_active_answered and len(set(norms)) == 1:
+        return entries[0][2], True
+
+    any_converged = any(e[1] == "CONVERGED" for e in entries)
+    aligned = False
+    if all_active_answered:
+        aligned = analyze_proposals([{"id": str(e[0]), "dropped": False, "proposal": e[2]} for e in entries])["alignment"] == "aligned"
+    if not (require_consensus_hint or any_converged or aligned):
+        return None, False
+
+    tok_sets = [_normalize_proposal_tokens(e[2]) for e in entries]
+    groups: dict[str, dict] = {}
+    for pos, (seat_idx, status, raw_prop, norm_key) in enumerate(entries):
+        g = groups.setdefault(
+            norm_key,
+            {"raw": raw_prop, "first_idx": seat_idx, "converged": 0, "votes": 0, "j_sum": 0.0, "positions": []},
+        )
+        g["votes"] += 1
+        if status == "CONVERGED":
+            g["converged"] += 1
+        g["positions"].append(pos)
+
+    for g in groups.values():
+        rep_pos = g["positions"][0]
+        a = tok_sets[rep_pos]
+        if entries:
+            g["j_sum"] = sum(
+                (len(a & b) / len(a | b)) if (a and b) else 0.0
+                for b in tok_sets
+            ) / len(entries)
+
+    best = max(
+        groups.values(),
+        key=lambda g: (g["converged"], g["votes"], round(g["j_sum"], 6), -g["first_idx"]),
+    )
+    return best["raw"], False
+
+
+def _norm_prop_key(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip().lower().strip(" .`"))
+
+
 def extract_open_objections(spec: dict, round_results: dict[str, dict], active_ids: set[str]) -> list[dict]:
     """Collect active blocking objections across active seats."""
     out: list[dict] = []

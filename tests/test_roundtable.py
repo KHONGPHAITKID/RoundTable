@@ -1600,6 +1600,78 @@ class RoundtableTests(unittest.TestCase):
         self.assertTrue(prep_json["prepared"])
         self.assertIn("next_command", prep_json)
 
+    def test_30_canonical_candidate_hint_for_aligned_and_ratify_rounds(self) -> None:
+        import rt_state
+
+        spec = roundtable.validate_spec({
+            "topic": "Canonical hint",
+            "problem": "Prevent paraphrased CONVERGED cap_reached by surfacing canonical PROPOSAL text.",
+            "cwd": str(self.cwd),
+            "max_rounds": 4,
+            "seats": [
+                {"id": "a", "role": "Arch", "provider": "gemini"},
+                {"id": "b", "role": "Skeptic", "provider": "codex"},
+                {"id": "c", "role": "Ops", "provider": "claude"},
+            ],
+        }, None, None)
+
+        # 1. Case/punctuation-equivalent proposals count as exact match
+        p_exact, is_exact = rt_state.select_candidate_proposal(
+            spec["seats"],
+            {
+                "a": {"ok": True, "status": "CONVERGED", "proposal": "Ship 068 down-step, GC dry-run, SA-4.1 now."},
+                "b": {"ok": True, "status": "OPEN", "proposal": "ship 068 down-step, gc dry-run, sa-4.1 now"},
+                "c": {"ok": True, "status": "CONVERGED", "proposal": "Ship 068 down-step, GC dry-run, SA-4.1 now"},
+            },
+            {"a", "b", "c"},
+        )
+        self.assertTrue(is_exact)
+        self.assertEqual(p_exact, "Ship 068 down-step, GC dry-run, SA-4.1 now.")
+
+        # 2. Divergent OPEN round without ratification stays None (no premature bias)
+        p_div, ex_div = rt_state.select_candidate_proposal(
+            spec["seats"],
+            {
+                "a": {"ok": True, "status": "OPEN", "proposal": "Use PostgreSQL queue with transactional outbox"},
+                "b": {"ok": True, "status": "OPEN", "proposal": "Drop database completely and write flat YAML files"},
+                "c": {"ok": True, "status": "OPEN", "proposal": "Keep SQLite in-memory cache with periodic snapshots"},
+            },
+            {"a", "b", "c"},
+            require_consensus_hint=False,
+        )
+        self.assertIsNone(p_div)
+        self.assertFalse(ex_div)
+
+        # 3. Aligned OPEN proposals (like session 141220 entering R4) surface most central canonical hint
+        p_al, ex_al = rt_state.select_candidate_proposal(
+            spec["seats"],
+            {
+                "a": {"ok": True, "status": "OPEN", "proposal": "Merge 068 down-step, default GC dry-run, build SA-4.1 now before 22/01"},
+                "b": {"ok": True, "status": "OPEN", "proposal": "Request DEV telemetry, merge 068 down-step, default GC dry-run, build SA-4.1 now"},
+                "c": {"ok": True, "status": "OPEN", "proposal": "Request DEV telemetry, merge 068 down-step, default GC dry-run, build SA-4.1 now before 22/01"},
+            },
+            {"a", "b", "c"},
+            require_consensus_hint=True,
+        )
+        self.assertFalse(ex_al)
+        self.assertIn("Request DEV telemetry", p_al)
+        self.assertIn("22/01", p_al)
+
+        # 4. Followup brief prints copy-verbatim instruction and neutralizes backticks
+        brief = roundtable.build_followup_brief(
+            spec,
+            spec["seats"][0],
+            4,
+            {"a": {"ok": True, "status": "OPEN", "proposal": "x"}},
+            {"a", "b", "c"},
+            ratification_required=True,
+            candidate_proposal=f"{p_al} `safe`",
+            candidate_is_exact=False,
+        )
+        self.assertIn("Canonical candidate `PROPOSAL:`", brief)
+        self.assertIn("copy this exact text verbatim", brief)
+        self.assertIn("'safe'", brief)
+
 
 if __name__ == "__main__":
     unittest.main()
