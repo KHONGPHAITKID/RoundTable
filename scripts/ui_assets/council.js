@@ -55,7 +55,7 @@
     const s = String(status || "").toUpperCase();
     if (s === "RUNNING") return "is-doing";
     if (s === "CONVERGED" || s === "APPROVED" || s === "DONE") return "is-ok";
-    if (s === "NEED_USER" || s === "REVISE" || s === "DIVIDED" || s === "PAUSED_USER_NOTES" || s === "CAP_REACHED" || s === "STALLED") return "is-warn";
+    if (s === "NEED_USER" || s === "REVISE" || s === "DIVIDED" || s === "PAUSED_USER_NOTES" || s === "CAP_REACHED" || s === "STALLED" || s === "TOKEN_CAPPED" || s === "CANCELLED") return "is-warn";
     if (s === "ERROR" || s === "BLOCKED" || s === "DROPPED") return "is-signal";
     return "is-src";
   }
@@ -78,6 +78,9 @@
       RUNNING: "Working",
       CAP_REACHED: "Max Rounds",
       STALLED: "Stalled",
+      SLEEPING: "Sleeping",
+      TOKEN_CAPPED: "Token Cap",
+      CANCELLED: "Cancelled",
       PAUSED_USER_NOTES: "Paused (Note)",
       ERROR: "Error",
       DONE: "Done",
@@ -368,8 +371,14 @@
     }
     if (outcome === "CAP_REACHED") {
       return {
-        headline: `Reached Max Rounds (${d.rounds_completed}/${d.max_rounds}) Without Full Agreement`,
-        desc: "The agents still have differing viewpoints. Compare each agent's final recommendation below."
+        headline: `Stopped Before Full Consensus (${d.rounds_completed}/${d.max_rounds})`,
+        desc: d.outcome_reason || "The agents hit a round or budget limit with differing viewpoints. Compare each agent's final recommendation below."
+      };
+    }
+    if (outcome === "CANCELLED") {
+      return {
+        headline: "Stopped by User",
+        desc: d.outcome_reason || "Debate was cancelled before completion. No failure strikes were recorded."
       };
     }
     if (outcome === "STALLED") {
@@ -584,6 +593,31 @@
       ? `<div class="stale-callout is-warn">${escapeHtml(d.synthesis.proposal_divergence_warning)}</div>`
       : "";
 
+    const openObjs = d.open_objections || [];
+    const evLedger = d.evidence_ledger || [];
+    const evRej = d.evidence_rejections || [];
+    const evTail = d.events || [];
+    const metaBadges = [
+      openObjs.length ? `<span class="tag is-warn">${openObjs.length} Open Objection(s)</span>` : "",
+      evLedger.length ? `<span class="tag is-src">${evLedger.length} Evidence Item(s)</span>` : "",
+      evRej.length ? `<span class="tag is-signal">${evRej.length} Rejected Citation(s)</span>` : "",
+      evTail.length ? `<span class="tag is-src">${evTail.length} Event(s)</span>` : "",
+    ].filter(Boolean).join(" ");
+
+    const continueBanner = (!d.live && ["NEED_USER", "PAUSED_USER_NOTES", "STALLED", "CAP_REACHED"].includes(String(d.outcome || "").toUpperCase()))
+      ? `<div class="rt-problem-card" style="margin-top:10px;">
+           <div class="rt-problem-head"><span class="rt-problem-title">Resume This Session</span></div>
+           <div class="rt-problem-body mono" style="font-size:12px;user-select:all;">python3 ~/.agents/skills/roundtable/scripts/roundtable.py --session "${escapeHtml(d.session_dir || d.name)}" --continue --note "..."</div>
+         </div>`
+      : "";
+
+    const reportCard = d.report
+      ? `<div class="rt-problem-card" style="margin-top:10px;">
+           <div class="rt-problem-head"><span class="rt-problem-title">Executive Report (report.md)</span><span style="display:flex;gap:4px;flex-wrap:wrap;">${metaBadges}</span></div>
+           <div class="council-md" style="max-height:240px;overflow:auto;">${renderMarkdown(d.report).html}</div>
+         </div>`
+      : (metaBadges ? `<div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;">${metaBadges}</div>` : "");
+
     return `
       <div class="rt-hero ${hCls}">
         <div class="rt-hero-top">
@@ -600,6 +634,8 @@
         ${divWarn}
         ${proposalsHtml}
         ${problemCard}
+        ${continueBanner}
+        ${reportCard}
       </div>
 
       <div class="section" style="margin-bottom:0;">
@@ -1472,13 +1508,18 @@
       state.fetchError = null;
       state.lastUpdatedAt = Date.now();
       const sig = JSON.stringify([
-        data.changed_ts, data.outcome, data.live, data.working,
+        data.changed_ts, data.outcome, data.outcome_reason, data.live, data.working,
         (data.participants || []).map(p => [
           p.id, p.status, p.model, p.cost_usd, p.steps_total, p.error_steps,
           p.proposal, p.rounds_completed, p.latest_step?.state, p.latest_step?.text,
           (p.rounds || []).map(r => [r.round, r.status, r.answer?.length || 0, r.steps_total, r.error_steps])
         ]),
-        (data.user_notes || []).length
+        (data.user_notes || []).length,
+        data.report?.length || 0,
+        (data.open_objections || []).length,
+        (data.evidence_ledger || []).length,
+        (data.evidence_rejections || []).length,
+        (data.events || []).length
       ]);
       if (resetSelection) {
         state.selectedRound = pickDefaultRound(data);

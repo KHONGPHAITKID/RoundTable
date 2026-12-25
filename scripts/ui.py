@@ -26,6 +26,13 @@ import time
 from urllib.parse import parse_qs, urlparse
 import webbrowser
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from rt_evidence import atomic_write_text  # noqa: E402
+from rt_state import normalize_usage  # noqa: E402
+
 MAX_TEXT_BYTES = 400_000
 TAIL_MARKER_BYTES = 16_384
 MAX_STEPS = 400
@@ -197,32 +204,16 @@ def _extract_u64(obj: dict, keys: tuple[str, ...]) -> int:
 
 
 def extract_tokens_and_cost(seat: str, usage: dict | None, cost_opt: float | None) -> dict:
-    """Provider-aware token totals:
-    - Codex: input_tokens already includes cached_input_tokens -> total = input + output
-    - Claude: input_tokens is uncached -> total = input + cache_read + cache_creation + output
-    - Gemini: input_tokens is uncached -> total = input + cache_read + output
-    """
-    out = _empty_usage()
-    if isinstance(cost_opt, (int, float)) and cost_opt >= 0:
-        out["cost_usd"] = float(cost_opt)
-    if isinstance(usage, dict):
-        out["has_tokens"] = True
-        out["input"] = _extract_u64(usage, ("input_tokens",))
-        out["output"] = _extract_u64(usage, ("output_tokens",))
-        out["cache_read"] = _extract_u64(usage, ("cached_input_tokens", "cache_read_tokens", "cache_read_input_tokens"))
-        cache_create = _extract_u64(usage, ("cache_creation_input_tokens",))
-        sl = seat.lower()
-        if sl == "codex":
-            out["total"] = out["input"] + out["output"]
-        elif sl == "claude":
-            out["total"] = out["input"] + out["cache_read"] + cache_create + out["output"]
-        else:
-            out["total"] = out["input"] + out["cache_read"] + out["output"]
-        if out["cost_usd"] is None:
-            uc = usage.get("cost_usd")
-            if isinstance(uc, (int, float)) and uc >= 0:
-                out["cost_usd"] = float(uc)
-    return out
+    """Shared provider-aware usage normalization delegated to rt_state.normalize_usage."""
+    nu = normalize_usage(seat, usage, cost_opt)
+    return {
+        "input": nu["input"],
+        "output": nu["output"],
+        "cache_read": nu["cache_read"],
+        "total": nu["total"],
+        "has_tokens": nu["has_tokens"],
+        "cost_usd": nu["cost_usd"],
+    }
 
 
 def parse_events(events_path: Path, seat: str) -> tuple[list[dict], int, str | None, dict | None, float | None, int]:
@@ -837,6 +828,20 @@ def load_roundtable(rt_dir: Path, include_content: bool) -> dict | None:
     dir_name = rt_dir.name
     result = read_json(rt_dir / "result.json")
     result = result if isinstance(result, dict) else {}
+    state_blob = read_json(rt_dir / "state.json")
+    state_blob = state_blob if isinstance(state_blob, dict) else {}
+    hist_list = result.get("round_history") if isinstance(result.get("round_history"), list) else (
+        state_blob.get("history") if isinstance(state_blob.get("history"), list) else []
+    )
+    logical_rounds_by_seat: dict[str, list[dict]] = {}
+    for h in hist_list:
+        if not isinstance(h, dict):
+            continue
+        rnum = int(h.get("round") or 0)
+        smap = h.get("seats") if isinstance(h.get("seats"), dict) else {}
+        for hsid, hr in smap.items():
+            if rnum > 0 and isinstance(hr, dict):
+                logical_rounds_by_seat.setdefault(hsid, []).append({**hr, "logical_round": rnum})
 
     topic = spec.get("topic") or dir_name
     effective_room = spec.get("effective_room") or result.get("effective_room") or spec.get("room") or slugify(dir_name)
@@ -855,7 +860,15 @@ def load_roundtable(rt_dir: Path, include_content: bool) -> dict | None:
     cost_reported_seats = 0
     max_round_seen = 0
     working_labels: list[str] = []
-    changed_ts = max(mtime_secs(rt_dir / "spec.json"), mtime_secs(rt_dir / "result.json"), mtime_secs(rt_dir / "transcript.md"))
+    changed_ts = max(
+        mtime_secs(rt_dir / "spec.json"),
+        mtime_secs(rt_dir / "result.json"),
+        mtime_secs(rt_dir / "transcript.md"),
+        mtime_secs(rt_dir / "report.md"),
+        mtime_secs(rt_dir / "events.jsonl"),
+        mtime_secs(rt_dir / "cancel.flag"),
+        mtime_secs(rt_dir / "context" / "evidence_ledger.json"),
+    )
 
     for seat_obj in seats_spec:
         if not isinstance(seat_obj, dict):
@@ -929,6 +942,44 @@ def load_roundtable(rt_dir: Path, include_content: bool) -> dict | None:
                         })
                 all_rounds.append(r)
 
+        # Align rounds against state/result logical round numbers when slept rounds exist
+        logical_entries = logical_rounds_by_seat.get(sid) or []
+        if logical_entries:
+            active_logical = [e for e in logical_entries if not e.get("skipped_sleep")]
+            slept_logical = [e for e in logical_entries if e.get("skipped_sleep")]
+            if len(active_logical) == len(all_rounds) and slept_logical:
+                aligned_rounds: list[dict] = []
+                for idx_r, r_item in enumerate(all_rounds):
+                    r_copy = {**r_item, "round": active_logical[idx_r]["logical_round"]}
+                    aligned_rounds.append(r_copy)
+                for sl in slept_logical:
+                    aligned_rounds.append({
+                        "round": sl["logical_round"],
+                        "local_round": sl["logical_round"],
+                        "status": "TOKEN_CAPPED" if sl.get("token_capped") else "SLEEPING",
+                        "ok": bool(sl.get("ok")),
+                        "running": False,
+                        "skipped_sleep": True,
+                        "token_capped": bool(sl.get("token_capped")),
+                        "model": sl.get("model"),
+                        "seconds": 0.0,
+                        "tokens": {"input": 0, "output": 0, "cache_read": 0, "total": 0},
+                        "has_tokens": False,
+                        "cost_usd": None,
+                        "proposal": sl.get("proposal"),
+                        "steps_count": 0,
+                        "steps_total": 0,
+                        "steps": [],
+                    })
+                aligned_rounds.sort(key=lambda x: int(x.get("round") or 0))
+                all_rounds = aligned_rounds
+                max_round_seen = max(max_round_seen, int(all_rounds[-1]["round"]))
+                if include_content:
+                    lr_map = {idx_r + 1: active_logical[idx_r]["logical_round"] for idx_r in range(len(active_logical))}
+                    for act in activity_stream:
+                        if act.get("participant_id") == sid and act.get("round") in lr_map:
+                            act["round"] = lr_map[act["round"]]
+
         res_seat = next((rs for rs in res_seats if isinstance(rs, dict) and rs.get("id") == sid), None)
         dropped = sid in dropped_ids
         if p_running:
@@ -996,23 +1047,46 @@ def load_roundtable(rt_dir: Path, include_content: bool) -> dict | None:
         else compute_round_summaries_from_last(participants, max(max_round_seen, rounds_completed))
     )
 
+    lease_alive = False
+    lock_file = rt_dir / "session.lock"
+    if lock_file.is_file():
+        try:
+            lpid = int((json.loads(lock_file.read_text(encoding="utf-8")) or {}).get("pid") or 0)
+            if lpid > 0:
+                os.kill(lpid, 0)
+                lease_alive = True
+        except (OSError, ValueError, TypeError):
+            lease_alive = False
+
+    if working_labels or lease_alive:
+        eff_outcome = "running"
+    elif (rt_dir / "cancel.flag").is_file() and outcome == "running":
+        eff_outcome = "cancelled"
+    elif not result and state_blob:
+        eff_outcome = "prepared" if (state_blob.get("prepared") and not hist_list) else "interrupted"
+    else:
+        eff_outcome = outcome
+
     obj = {
         "id": f"rt:{dir_name}",
         "kind": "roundtable",
         "name": dir_name,
+        "session_dir": str(rt_dir),
+        "lease_active": lease_alive,
         "title": topic,
         "subtitle": "",
         "room_id": effective_room,
         "host": spec.get("host"),
         "cwd": spec.get("cwd"),
-        "outcome": "running" if working_labels else outcome,
+        "outcome": eff_outcome,
+        "outcome_reason": result.get("outcome_reason"),
         "degraded": degraded,
         "dropped_seats": dropped_seats,
         "rounds_completed": rounds_completed,
         "max_rounds": max_rounds,
         "round_summaries": round_summaries,
         "working": working_labels,
-        "live": bool(working_labels),
+        "live": bool(working_labels) or lease_alive,
         "changed_ts": changed_ts,
         "tokens": {"input": total_usage["input"], "output": total_usage["output"], "cache_read": total_usage["cache_read"], "total": total_usage["total"]},
         "has_cost": total_usage["cost_usd"] is not None,
@@ -1027,11 +1101,34 @@ def load_roundtable(rt_dir: Path, include_content: bool) -> dict | None:
             if (rt_dir / "transcript.md").is_file()
             else ("", False)
         )
+        rep_text, rep_trunc = (
+            read_text_bounded(rt_dir / "report.md", MAX_TEXT_BYTES)
+            if (rt_dir / "report.md").is_file()
+            else ("", False)
+        )
+        ev_ledger = read_json(rt_dir / "context" / "evidence_ledger.json")
+        ev_rej = read_json(rt_dir / "context" / "evidence_rejections.json")
+        rt_events: list[dict] = []
+        ev_jsonl = rt_dir / "events.jsonl"
+        if ev_jsonl.is_file():
+            try:
+                for ln in ev_jsonl.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]:
+                    ln_s = ln.strip()
+                    if ln_s.startswith("{"):
+                        rt_events.append(json.loads(ln_s))
+            except (OSError, ValueError):
+                pass
         obj.update({
             "problem": spec.get("problem") or "",
             "transcript": trans_text,
             "transcript_truncated": trans_trunc,
+            "report": rep_text,
+            "report_truncated": rep_trunc,
             "synthesis": result.get("synthesis"),
+            "open_objections": (result.get("synthesis") or {}).get("open_objections") or [],
+            "evidence_ledger": ev_ledger if isinstance(ev_ledger, list) else [],
+            "evidence_rejections": ev_rej if isinstance(ev_rej, list) else [],
+            "events": rt_events,
             "activity_stream": activity_stream,
             "activity_total": activity_total,
             "activity_truncated": activity_truncated,
@@ -1380,6 +1477,10 @@ def stop_council_session(home: Path, session_id: str) -> dict:
     if kind == "room":
         run_dirs = collect_room_run_dirs(home, d)
     else:
+        try:
+            atomic_write_text(d / "cancel.flag", f"{time.time()}\n")
+        except OSError:
+            pass
         run_dirs = []
         seats_root = d / "seats"
         if seats_root.is_dir():
@@ -1412,7 +1513,19 @@ def stop_council_session(home: Path, session_id: str) -> dict:
         except OSError as exc:
             trouble.append(f"SIGTERM failed for PID {pid}: {exc}")
 
-    return {"ok": stopped > 0 and not trouble, "stopped": stopped, "detail": "; ".join(trouble)}
+    lease_alive = False
+    if kind != "room":
+        lock_file = d / "session.lock"
+        if lock_file.is_file():
+            try:
+                lpid = int((json.loads(lock_file.read_text(encoding="utf-8")) or {}).get("pid") or 0)
+                if lpid > 0:
+                    os.kill(lpid, 0)
+                    lease_alive = True
+            except (OSError, ValueError, TypeError):
+                lease_alive = False
+
+    return {"ok": (stopped > 0 or lease_alive) and not trouble, "stopped": stopped, "lease_active": lease_alive, "detail": "; ".join(trouble)}
 
 
 def make_handler(council_home: Path, bound_port_holder: list[int]):

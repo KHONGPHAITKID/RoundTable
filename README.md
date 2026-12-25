@@ -13,7 +13,9 @@ Run blind Round 1 analysis + multi-round anonymized cross-examination across **2
   2. Model & reasoning effort per seat (`xhigh`, `high`, `medium`, etc.)
   3. Roles & exact role-to-seat permutation last
 - **Blind Round 1 + anonymized peer debate:** Round 1 runs in parallel without peer visibility; Rounds `2..N` mask provider and model names behind role labels + seat IDs (`<<<PEER_RESPONSE ...>>>`) to reduce model-identity bias.
-- **Per-seat timeouts & resilience:** Supports per-seat `r1_timeout` and `timeout`, clean timeout diagnostics, strict 2-line trailer parsing (`PROPOSAL:` + `STATUS:`), 2-strike dead-seat dropping, and atomic round checkpointing (`result.json`, `transcript.md`).
+- **Phase-aware routing & universal token/USD circuit breakers:** Supports per-phase `model`/`effort` overrides (`phase_profiles`) forwarded cleanly on resumed rounds, process-tree cleanup on timeout, and `--max-cost-usd` / `--max-tokens` / `--max-tokens-per-seat` budget caps covering unpriced CLIs without double-counting sleeping seats.
+- **Typed evidence ledger & taint fencing:** Deterministic host adapters (`file_slice`, `symbol_outline`, `git_diff`, and SSRF-guarded opt-in `url`) materialize content-addressed `[EV-...]` entries in `context/evidence_ledger.json`, mechanically verify `file:line` citations, and neutralize fence markers in peer/context inputs.
+- **Hardened objection-driven convergence:** Tracks blocking `OBJECTIONS:`, routes selective sleep around open objections, preserves analytical rationale inside peer deltas, writes executive `report.md` + `events.jsonl`, and blocks false convergence on divergent proposals or unratified caps.
 - **Claude API env forwarding without `/login`:** Safely forwards allowlisted env keys from `~/.claude/settings.json` (`env`) to Claude subprocesses only — never printing or persisting secrets.
 - **Bundled Trace UI (`scripts/ui.py`):** Localhost-only (`127.0.0.1`) Python stdlib web viewer with Agent × Round Debate Matrix, live tool timeline (including live Claude Code JSONL transcripts), token & cost metrics, full brief/answer reader, note inbox, and `SIGTERM` stop button.
 
@@ -111,11 +113,13 @@ roundtable/
 ├── LICENSE                   # MIT License
 ├── scripts/
 │   ├── roundtable.py         # Multi-round debate orchestrator wrapping council's ask.py
+│   ├── rt_evidence.py        # Typed content-addressed evidence ledger, host adapters & taint fencing
+│   ├── rt_state.py           # Phase routing, process-tree kill, token caps & convergence state machine
 │   ├── ui.py                 # Standalone Trace UI server (127.0.0.1 stdlib HTTP + JSON API)
 │   └── ui_assets/            # Frontend HTML/CSS/JS assets for Trace UI
-└── tests/
-    ├── test_roundtable.py    # 13 offline unit tests for roundtable.py
-    └── test_ui.py            # 2 offline HTTP & token/cost math tests for ui.py
+tests/
+    ├── test_roundtable.py    # Offline unit & regression tests for roundtable orchestration
+    └── test_ui.py            # Offline HTTP & token/cost math tests for ui.py
 ```
 
 ---

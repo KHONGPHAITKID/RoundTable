@@ -13,6 +13,7 @@ COUNCIL_REPO="${COUNCIL_REPO_URL:-https://github.com/chaseai-yt/council.git}"
 TARGETS=()
 PROJECT_DIR=""
 WITH_COUNCIL=0
+FORCE_COPY=0
 
 usage() {
   cat <<'EOF'
@@ -24,6 +25,7 @@ Options:
   --antigravity     Install/link for Google Antigravity (~/.gemini/config/skills)
   --claude          Install/link for Claude Code (~/.claude/skills)
   --project <dir>   Install into <dir>/.agents/skills/roundtable (workspace-local)
+  --copy            Copy skill files instead of creating symlinks (useful on Windows)
   --with-council    Clone chaseai-yt/council alongside roundtable if ask.py is missing
   -h, --help        Show this help
 EOF
@@ -38,6 +40,7 @@ while [[ $# -gt 0 ]]; do
     --project)
       [[ $# -ge 2 ]] || { echo "Error: --project requires a directory" >&2; exit 2; }
       PROJECT_DIR="$2"; shift 2 ;;
+    --copy) FORCE_COPY=1; shift ;;
     --with-council) WITH_COUNCIL=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
@@ -67,11 +70,27 @@ link_or_copy_skill() {
     return 0
   fi
 
-  if [[ -L "${dest}" || ! -e "${dest}" ]]; then
-    ln -sfn "${canon_src}" "${dest}"
-    echo "ok  ${dest} -> ${canon_src}"
+  if [[ ${FORCE_COPY} -eq 0 && ( -L "${dest}" || ! -e "${dest}" ) ]]; then
+    if ln -sfn "${canon_src}" "${dest}" 2>/dev/null; then
+      echo "ok  ${dest} -> ${canon_src}"
+      return 0
+    fi
+  fi
+
+  if [[ -L "${dest}" ]]; then
+    rm -f "${dest}"
+  fi
+  if [[ ! -e "${dest}" ]]; then
+    cp -a "${canon_src}" "${dest}"
+    rm -rf "${dest}/.git" "${dest}/__pycache__" "${dest}/scripts/__pycache__" "${dest}/tests/__pycache__"
+    echo "ok  ${dest} (copied from ${canon_src})"
+  elif [[ ${FORCE_COPY} -eq 1 && -f "${dest}/SKILL.md" ]]; then
+    rm -rf "${dest}"
+    cp -a "${canon_src}" "${dest}"
+    rm -rf "${dest}/.git" "${dest}/__pycache__" "${dest}/scripts/__pycache__" "${dest}/tests/__pycache__"
+    echo "ok  ${dest} (refreshed copy from ${canon_src})"
   else
-    echo "skip ${dest} (existing non-symlink directory; remove or update manually)"
+    echo "skip ${dest} (existing directory; remove or verify contents manually)"
   fi
 }
 
@@ -96,6 +115,7 @@ else
     case "${t}" in
       codex)
         link_or_copy_skill "${BASE_SKILL}" "${AGENTS_SKILLS}" "roundtable"
+        link_or_copy_skill "${BASE_SKILL}" "${CODEX_SKILLS}" "roundtable"
         ;;
       antigravity)
         link_or_copy_skill "${BASE_SKILL}" "${ANTIGRAVITY_SKILLS}" "roundtable"
@@ -125,6 +145,7 @@ if [[ -z "${ASK_FOUND}" && ${WITH_COUNCIL} -eq 1 ]]; then
     echo "Installing companion skill chaseai-yt/council into ${AGENTS_SKILLS}/council ..."
     mkdir -p "${AGENTS_SKILLS}"
     git clone --depth 1 "${COUNCIL_REPO}" "${AGENTS_SKILLS}/council"
+    link_or_copy_skill "${AGENTS_SKILLS}/council" "${CODEX_SKILLS}" "council"
     link_or_copy_skill "${AGENTS_SKILLS}/council" "${CLAUDE_SKILLS}" "council"
     link_or_copy_skill "${AGENTS_SKILLS}/council" "${ANTIGRAVITY_SKILLS}" "council"
     ASK_FOUND="${AGENTS_SKILLS}/council/scripts/ask.py"

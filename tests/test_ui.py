@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from http.server import ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -172,6 +173,59 @@ class RoundtableUiTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_03_slept_round_alignment_artifacts_and_cancel_flag(self) -> None:
+        rt_dir = self.home / "roundtables" / self.rt_id
+        # Add Track 1-3 artifacts and R3 sleeping + R4 awake history for auditor
+        res_data = json.loads((rt_dir / "result.json").read_text(encoding="utf-8"))
+        res_data["outcome"] = "cap_reached"
+        res_data["outcome_reason"] = "unratified sleeping seat(s) at max_rounds"
+        res_data["rounds_completed"] = 4
+        res_data["synthesis"] = {"open_objections": [{"id": "OBJ-1", "seat_id": "skeptic", "role": "Skeptic", "text": "Need lock"}]}
+        res_data["round_history"] = [
+            {"round": 1, "seats": {"auditor": {"ok": True}, "skeptic": {"ok": True}}},
+            {"round": 2, "seats": {"auditor": {"ok": True}, "skeptic": {"ok": True}}},
+            {"round": 3, "seats": {"auditor": {"ok": True, "skipped_sleep": True, "proposal": "Use Plan A"}, "skeptic": {"ok": True}}},
+            {"round": 4, "seats": {"auditor": {"ok": True}, "skeptic": {"ok": True}}},
+        ]
+        (rt_dir / "result.json").write_text(json.dumps(res_data), encoding="utf-8")
+        (rt_dir / "report.md").write_text("# Executive Report\nAgreed summary.\n", encoding="utf-8")
+        (rt_dir / "events.jsonl").write_text(json.dumps({"event": "session_finished", "outcome": "cap_reached"}) + "\n", encoding="utf-8")
+        ctx_dir = rt_dir / "context"
+        ctx_dir.mkdir(exist_ok=True)
+        (ctx_dir / "evidence_ledger.json").write_text(json.dumps([{"id": "EV-1", "type": "context_file"}]), encoding="utf-8")
+        (ctx_dir / "evidence_rejections.json").write_text(json.dumps([{"line": 99}]), encoding="utf-8")
+
+        # Add r3 answer on disk for auditor (which corresponds to logical round 4 since logical R3 slept!)
+        cx_dir = rt_dir / "seats" / "auditor" / "a1"
+        meta = json.loads((cx_dir / "meta.json").read_text(encoding="utf-8"))
+        meta["rounds"].append({"round": 3, "ok": True, "seconds": 5.0, "usage": {"input_tokens": 100, "output_tokens": 20}})
+        (cx_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        (cx_dir / "r3-brief.md").write_text("# R4 Wake\n", encoding="utf-8")
+        (cx_dir / "r3-answer.md").write_text("PROPOSAL: Use Plan A\nSTATUS: CONVERGED\n", encoding="utf-8")
+
+        detail = ui.get_council_session(self.home, f"rt:{self.rt_id}")
+        self.assertEqual(detail["session_dir"], str(rt_dir))
+        self.assertFalse(detail["lease_active"])
+        self.assertEqual(detail["outcome_reason"], "unratified sleeping seat(s) at max_rounds")
+        self.assertIn("Executive Report", detail["report"])
+        self.assertEqual(len(detail["events"]), 1)
+        self.assertEqual(len(detail["evidence_ledger"]), 1)
+        self.assertEqual(len(detail["evidence_rejections"]), 1)
+        self.assertEqual(len(detail["open_objections"]), 1)
+
+        aud_rounds = detail["participants"][0]["rounds"]
+        self.assertEqual([r["round"] for r in aud_rounds], [1, 2, 3, 4])
+        self.assertEqual(aud_rounds[2]["status"], "SLEEPING")
+        self.assertTrue(aud_rounds[2]["skipped_sleep"])
+        self.assertEqual(aud_rounds[3]["status"], "CONVERGED")
+
+        # Live lease keeps session running and stop_council_session returns ok=True
+        (rt_dir / "session.lock").write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+        res_stop = ui.stop_council_session(self.home, f"rt:{self.rt_id}")
+        self.assertTrue(res_stop["ok"])
+        self.assertTrue((rt_dir / "cancel.flag").is_file())
+        (rt_dir / "session.lock").unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

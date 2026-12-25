@@ -23,7 +23,20 @@ Pass JSON via `--spec -` (stdin recommended so specs never touch `/tmp`).
   "max_rounds": 4,
   "timeout": 600,
   "max_cost_usd": null,
+  "max_tokens": null,
+  "max_tokens_per_seat": null,
   "adaptive_dispatch": true,
+  "allow_url_fetch": false,
+  "phase_profiles": {
+    "r1": {"effort": "high"},
+    "debate": {"effort": "medium"},
+    "ratify": {"effort": "low"}
+  },
+  "evidence_sources": [
+    {"type": "file_slice", "path": "src/app.py", "start_line": 1, "end_line": 120},
+    {"type": "symbol_outline", "path": "src/app.py"},
+    {"type": "git_diff", "ref": "HEAD~1..HEAD"}
+  ],
   "seats": [
     {
       "id": "seat-1-slug",
@@ -45,9 +58,9 @@ Pass JSON via `--spec -` (stdin recommended so specs never touch `/tmp`).
   `python3 SCRIPTS/roundtable.py --presets`
 - Check binaries, `ask.py` path, and spec paths (zero model quota used):
   `python3 SCRIPTS/roundtable.py --doctor --spec - <<'EOF' ... EOF`
-- Ping providers live (`--check` uses tiny test quota):
-  `python3 SCRIPTS/roundtable.py --check`
-- Materialize validated evidence pack only (`session_dir/context/context_pack.md`):
+- Ping providers live (`--check` uses tiny test quota; filter with `--providers` if needed):
+  `python3 SCRIPTS/roundtable.py --check [--providers codex,claude]`
+- Materialize validated evidence pack, `evidence_ledger.json`, and resumable `state.json` (chain directly via `--session <dir> --continue`):
   `python3 SCRIPTS/roundtable.py --prepare --spec - <<'EOF' ... EOF`
 
 ## Claude Auth Forwarding

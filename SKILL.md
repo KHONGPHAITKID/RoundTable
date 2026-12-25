@@ -24,24 +24,26 @@ Skip only sub-steps already answered explicitly by the user; ask missing sub-ste
 
 Choose `"mode"`: `"repo"` (default code/git), `"docs"` (specs/RFCs), or `"general"` (open-ended; `cwd` optional). Run a quick read-only preflight: list exact paths in `context_files` (for tool-restricted seats), add diffs/snippets in `extra_context`, and pass `--spec -` via stdin.
 
-- Optional pre-checks (0 quota): `python3 SCRIPTS/roundtable.py --doctor --spec -`
-- Optional evidence pack prep: `python3 SCRIPTS/roundtable.py --prepare --spec -` (creates `session_dir/context/context_pack.md`, auto-generated at run start too).
+- Optional pre-checks (0 quota): `python3 SCRIPTS/roundtable.py --doctor [--providers codex,claude] --spec -`
+- Optional live ping: `python3 SCRIPTS/roundtable.py --check [--providers codex,claude]`
+- Optional evidence pack prep: `python3 SCRIPTS/roundtable.py --prepare --spec -` (writes `context_pack.md`, `evidence_ledger.json`, and resumable `state.json`; chain immediately via `--session <dir> --continue`).
+- Phase routing & token caps: optional `"phase_profiles"` (`r1`/`debate`/`ratify`), `--max-tokens`, `--max-tokens-per-seat`, and `--max-cost-usd`.
 - Slow reasoning seats: set per-seat `"r1_timeout": 900`, `"timeout": 900` (when `effort` is omitted on `claude`, `roundtable.py` defaults to `"medium"` and discloses it in `spec.json`/`result.json`).
 - Live UI: run `python3 SCRIPTS/ui.py` (`http://127.0.0.1:8766/`).
 
 ## Step 3 — Run `roundtable.py`
 
-Run in background (`SCRIPTS/roundtable.py --spec -` reading spec JSON from stdin):
-- Blind Round 1 → Structured Delta Peer Debate (Rounds `2..N`) → Consensus or early stop (`converged`, `stalled`, `need_user`, `paused_user_notes`, `cap_reached`, `error`).
-- Resume paused/stalled/capped sessions without re-running Round 1:
+Run in background (`SCRIPTS/roundtable.py --spec - [--compact-output]` reading spec JSON from stdin):
+- Blind Round 1 → Structured Delta Peer Debate (Rounds `2..N`) → Consensus or early stop (`converged`, `stalled`, `need_user`, `paused_user_notes`, `cap_reached`, `cancelled`, `error`).
+- Resume paused/stalled/capped sessions without re-running Round 1 (pass `--force` only to override terminal states):
   `python3 SCRIPTS/roundtable.py --session <session_dir> --continue --note "<input>"`
 
 ## Step 4 — Verify & synthesize
 
-Read `result.json` (`synthesis` block + `seats`) and `transcript.md`:
-1. Check `synthesis.proposal_divergence_warning` and compare final `PROPOSAL:` lines side by side — downgrade conflicting proposals to unresolved instead of reporting false unanimity.
+Read `result.json` (`synthesis` block + `seats`) and `report.md` first (read `transcript.md` only when non-converged, degraded, divergent, or when deep quotes are needed):
+1. Check `synthesis.proposal_divergence_warning`, `synthesis.open_objections`, and compare final `PROPOSAL:` lines side by side — downgrade conflicting proposals to unresolved instead of reporting false unanimity.
 2. Verify checkable claims (`file:line`, flags, APIs) against real files before stating them as fact.
-3. Report concisely: outcome/panel/usage (`metered_usd` separate from unpriced CLI tokens), degraded/dropped warnings prominently at top, agreed solution (or conflict table), key concessions, remaining risks, link to `transcript.md`, and offer `python3 SCRIPTS/ui.py`.
+3. Report concisely: outcome/panel/usage (`metered_usd` separate from unpriced CLI `budget_tokens`; `report.md` & `events.jsonl` saved in `session_dir`), degraded/dropped warnings prominently at top, agreed solution (or conflict table), key concessions, remaining risks, link to `transcript.md`, and offer `python3 SCRIPTS/ui.py`.
 
 ## Rules
 
