@@ -19,6 +19,8 @@ Skip only sub-steps already answered explicitly by the user; ask missing sub-ste
    Never lock fixed models per provider. Offer each CLI's default (`null`) or per-seat overrides (run `agy models` if the user wants to browse Antigravity models). *(Combine 1a+1b only if a preset count was chosen upfront.)*
 3. **1c. Roles & role-to-seat permutation (ASK LAST):**
    Only after seats `#1..#N` (provider + model) are locked, ask which **N roles** to use and how to assign them across `#1..#N`. *(Info hint only: `codex` has read-only shell/git, `claude` has Read/Glob/Grep, `gemini` has exact-path `read_file`.)* Disclose shared blind spots if any provider holds >1 seat.
+4. **1d. Invisible Verify Agent (optional, off by default):**
+   Ask whether to enable an **invisible per-round Verify Agent** (`off` by default, or `on` with a chosen provider/model; CLI `--verify-agent --verify-provider <p>`). Observe-only: runs after each round to detect cheating, fabrication, prompt injection, or coercion/provocation without real debate, writes incident docs (`verifier/incidents.md` + `~/.council/verifier-incidents.md`), and is completely hidden and access-blocked from all council seats.
 
 ## Step 2 — Preflight & prepare spec
 
@@ -43,7 +45,7 @@ Run in background (`SCRIPTS/roundtable.py --spec - [--compact-output]` reading s
 Read `result.json` (`synthesis` block + `seats`) and `report.md` first (read `transcript.md` only when non-converged, degraded, divergent, or when deep quotes are needed):
 1. Check `synthesis.proposal_divergence_warning`, `synthesis.open_objections`, and compare final `PROPOSAL:` lines side by side — downgrade conflicting proposals to unresolved instead of reporting false unanimity.
 2. Verify checkable claims (`file:line`, flags, APIs) against real files before stating them as fact.
-3. Report concisely: outcome/panel/usage (`metered_usd` separate from unpriced CLI `budget_tokens`; `report.md` & `events.jsonl` saved in `session_dir`), degraded/dropped warnings prominently at top, agreed solution (or conflict table), key concessions, remaining risks, link to `transcript.md`, and offer `python3 SCRIPTS/ui.py`.
+3. Report concisely: outcome/panel/usage (`metered_usd` separate from unpriced CLI `budget_tokens`; `report.md` & `events.jsonl` saved in `session_dir`), degraded/dropped warnings prominently at top, agreed solution (or conflict table), key concessions, remaining risks, link to `transcript.md`, any Verify Agent findings (`verifier/incidents.md` when enabled & flagged), and offer `python3 SCRIPTS/ui.py`.
 
 ## Rules
 

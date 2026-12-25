@@ -856,6 +856,7 @@ def render_report(
     synthesis: dict,
     open_objections: list[dict],
     evidence_ledger: list[dict],
+    verifier_summary: dict | None = None,
 ) -> str:
     """Generate concise executive report.md for host agents and UI."""
     cost = synthesis.get("cost_summary") or {}
@@ -926,5 +927,19 @@ def render_report(
         lines.append(f"- **Token-Capped Seats:** {', '.join(budget['exceeded_seats'])}")
     if budget.get("unknown_usage"):
         lines.append(f"- **Unknown Usage Seats:** {', '.join(cost.get('unknown_usage_seats') or [])}")
+    if isinstance(verifier_summary, dict) and verifier_summary.get("enabled"):
+        lines += [
+            "",
+            "## Verifier Audit (Invisible Observe-Only)",
+            f"- **Verifier:** `{verifier_summary.get('provider')}`"
+            + (f" / `{verifier_summary['model']}`" if verifier_summary.get("model") else "")
+            + f" | **Rounds Audited:** {verifier_summary.get('rounds_audited', 0)}"
+            + f" | **Verdict:** `{verifier_summary.get('verdict', 'clean')}`"
+            + f" (`{verifier_summary.get('findings_count', 0)}` findings)",
+        ]
+        if verifier_summary.get("incidents_path"):
+            lines.append(f"- **Session Incident Doc (blocked from seats):** `{verifier_summary['incidents_path']}`")
+        if verifier_summary.get("global_incidents_path"):
+            lines.append(f"- **Global Incident Ledger:** `{verifier_summary['global_incidents_path']}`")
     lines.append(f"- **Full Transcript:** `{session_dir / 'transcript.md'}`")
     return "\n".join(lines) + "\n"

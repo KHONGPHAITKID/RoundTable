@@ -27,6 +27,14 @@ Pass JSON via `--spec -` (stdin recommended so specs never touch `/tmp`).
   "max_tokens_per_seat": null,
   "adaptive_dispatch": true,
   "allow_url_fetch": false,
+  "verify_agent": {
+    "enabled": false,
+    "provider": "codex",
+    "model": null,
+    "effort": null,
+    "timeout": 180,
+    "action": "document"
+  },
   "phase_profiles": {
     "r1": {"effort": "high"},
     "debate": {"effort": "medium"},
@@ -62,6 +70,12 @@ Pass JSON via `--spec -` (stdin recommended so specs never touch `/tmp`).
   `python3 SCRIPTS/roundtable.py --check [--providers codex,claude]`
 - Materialize validated evidence pack, `evidence_ledger.json`, and resumable `state.json` (chain directly via `--session <dir> --continue`):
   `python3 SCRIPTS/roundtable.py --prepare --spec - <<'EOF' ... EOF`
+
+## Optional Invisible Verify Agent (`verify_agent`)
+
+Set `"verify_agent": true` or pass `--verify-agent` (plus optional `--verify-provider`, `--verify-model`, `--verify-effort`) to enable silent post-round behavioral auditing:
+- Purely observe-and-document (`action: "document"`): writes `<session_dir>/verifier/r<N>-audit.json`, `<session_dir>/verifier/incidents.md`, and appends flagged anomalies to `~/.council/verifier-incidents.md` (override/disable global log via `"incident_log": false` in tests).
+- Never exposed to council seats (`spec.seats`, `briefs/`, `context/`, and `promoted_paths` exclude it; `validate_spec` and `rt_evidence.py` block seat access to verifier paths). See `references/verifier-playbook.md`.
 
 ## Claude Auth Forwarding
 

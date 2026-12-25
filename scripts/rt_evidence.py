@@ -138,8 +138,63 @@ def _extract_python_outline(path: Path, text: str) -> str:
     return "\n".join(out)[:MAX_OUTLINE_CHARS]
 
 
-def _resolve_in_scope(raw_path: str, allowed_roots: list[Path]) -> Path | None:
-    """Fail-closed containment check: empty allowed_roots refuses all paths."""
+DEFAULT_GLOBAL_INCIDENT_LOG = Path.home() / ".council" / "verifier-incidents.md"
+
+
+def is_protected_verifier_path(
+    raw_path: Path | str,
+    session_dir: Path | None = None,
+    extra_protected: list[Path | str] | None = None,
+) -> bool:
+    """Return True if raw_path points inside any verify-agent directory or incident doc."""
+    try:
+        p = Path(raw_path).expanduser().resolve()
+    except OSError:
+        return False
+
+    if p.name == "verifier-incidents.md" or p == DEFAULT_GLOBAL_INCIDENT_LOG.expanduser().resolve():
+        return True
+
+    for raw in (extra_protected or []):
+        if not raw:
+            continue
+        try:
+            ep = Path(str(raw)).expanduser().resolve()
+            if p == ep or ep in p.parents:
+                return True
+        except OSError:
+            continue
+
+    if session_dir is not None:
+        try:
+            vdir = Path(session_dir).expanduser().resolve() / "verifier"
+            if p == vdir or vdir in p.parents:
+                return True
+        except OSError:
+            pass
+
+    parts = [part.lower() for part in p.parts]
+    for idx, part in enumerate(parts):
+        if part != "verifier":
+            continue
+        if ".council" in parts[:idx] or (idx > 0 and parts[idx - 1] in (".council", "roundtables")):
+            return True
+        cand_vdir = Path(*p.parts[: idx + 1])
+        parent_dir = cand_vdir.parent
+        if (cand_vdir / "incidents.md").is_file() or (cand_vdir / "r1-audit.json").is_file():
+            return True
+        if (parent_dir / "spec.json").is_file() or (parent_dir / "state.json").is_file():
+            return True
+    return False
+
+
+def _resolve_in_scope(
+    raw_path: str,
+    allowed_roots: list[Path],
+    *,
+    extra_protected: list[Path | str] | None = None,
+) -> Path | None:
+    """Fail-closed containment check: empty allowed_roots or verifier paths refuse access."""
     if not allowed_roots or not raw_path:
         return None
     p = Path(raw_path)
@@ -149,6 +204,8 @@ def _resolve_in_scope(raw_path: str, allowed_roots: list[Path]) -> Path | None:
             resolved = cand.resolve(strict=True)
         except OSError:
             continue
+        if is_protected_verifier_path(resolved, extra_protected=extra_protected):
+            return None
         if resolved.is_file() and any(resolved.is_relative_to(r) for r in allowed_roots):
             return resolved
     return None
@@ -645,7 +702,15 @@ def promote_evidence_paths(
         for cand_raw, start_ln, end_ln in candidates_to_check:
             if cand_raw.startswith(("http://", "https://")):
                 continue
-            resolved = _resolve_in_scope(cand_raw, allowed_roots)
+            vcfg = spec.get("verify_agent") if isinstance(spec.get("verify_agent"), dict) else {}
+            extra_prot = [context_dir.parent / "verifier", vcfg.get("incident_log")]
+            cand_path = Path(cand_raw)
+            if not cand_path.is_absolute():
+                cand_path = allowed_roots[0] / cand_path
+            if is_protected_verifier_path(cand_path, extra_protected=extra_prot):
+                rejected.append({"seat_id": sid, "path": cand_raw, "reason": "protected_verifier_path"})
+                continue
+            resolved = _resolve_in_scope(cand_raw, allowed_roots, extra_protected=extra_prot)
             if not resolved:
                 if start_ln is not None:
                     rejected.append({"seat_id": sid, "path": cand_raw, "reason": "unresolved_or_out_of_scope"})

@@ -73,6 +73,16 @@ from rt_state import (  # noqa: E402
     select_candidate_proposal,
     select_sleeping_seats,
 )
+from rt_verifier import (  # noqa: E402
+    build_verifier_brief,
+    ensure_verifier_dir,
+    is_protected_verifier_path,
+    make_private_verifier_room,
+    normalize_verify_agent,
+    parse_verifier_output,
+    record_verifier_round_docs,
+    summarize_verifier_history,
+)
 
 _ACTIVE_PROCS_LOCK = threading.Lock()
 _ACTIVE_PROCS: set[subprocess.Popen] = set()
@@ -634,6 +644,7 @@ def validate_spec(
     max_cost_override: float | None = None,
     max_tokens_override: int | None = None,
     max_tokens_per_seat_override: int | None = None,
+    verify_overrides: dict | None = None,
 ) -> dict:
     if not isinstance(spec, dict):
         raise RoundtableError("spec JSON must be an object")
@@ -661,6 +672,12 @@ def validate_spec(
     else:
         cwd = None
 
+    try:
+        verify_agent = normalize_verify_agent(spec.get("verify_agent"), seats, cli_overrides=verify_overrides)
+    except ValueError as exc:
+        raise RoundtableError(str(exc)) from exc
+    extra_prot = [verify_agent["incident_log"]] if verify_agent and verify_agent.get("incident_log") else []
+
     read_dirs: list[Path] = []
     for raw_rd in (spec.get("read_dirs") or []):
         if not raw_rd:
@@ -669,6 +686,8 @@ def validate_spec(
         if not rd.is_dir():
             raise RoundtableError(f"spec 'read_dirs' entry is not a directory: {rd}")
         _reject_broad_dir(rd, "spec 'read_dirs' entry")
+        if is_protected_verifier_path(rd, extra_protected=extra_prot):
+            raise RoundtableError(f"spec 'read_dirs' cannot target protected verify-agent path: {rd}")
         read_dirs.append(rd)
 
     allowed_roots = [*( [Path(cwd)] if cwd else [] ), *read_dirs]
@@ -677,6 +696,8 @@ def validate_spec(
         if not raw_cf:
             continue
         cf = _expand_resolve(str(raw_cf))
+        if is_protected_verifier_path(cf, extra_protected=extra_prot):
+            raise RoundtableError(f"context_files cannot include protected verify-agent path: {cf}")
         if not allowed_roots or not any(cf.is_relative_to(root) for root in allowed_roots):
             raise RoundtableError(
                 f"context_files entry '{cf}' is outside cwd and read_dirs; add its directory to read_dirs explicitly"
@@ -714,6 +735,9 @@ def validate_spec(
     adaptive_dispatch = bool(spec.get("adaptive_dispatch", True))
     phase_profiles = _normalize_phase_profiles(spec.get("phase_profiles"), "spec.phase_profiles")
     evidence_sources = _normalize_evidence_sources(spec.get("evidence_sources"), allowed_roots=allowed_roots)
+    for src in evidence_sources:
+        if src.get("path") and is_protected_verifier_path(src["path"], extra_protected=extra_prot):
+            raise RoundtableError(f"evidence_sources cannot reference protected verify-agent path: {src['path']}")
     allow_url_fetch = bool(spec.get("allow_url_fetch", False))
 
     room = slugify(spec["room"]) if spec.get("room") else None
@@ -736,6 +760,7 @@ def validate_spec(
         "phase_profiles": phase_profiles,
         "evidence_sources": evidence_sources,
         "allow_url_fetch": allow_url_fetch,
+        "verify_agent": verify_agent,
         "room": room,
     }
 
@@ -1205,6 +1230,174 @@ def invoke_ask(
     }
 
 
+def invoke_verifier_round(
+    ask_script: Path,
+    vcfg: dict,
+    spec: dict,
+    session_dir: Path,
+    context_dir: Path,
+    effective_cwd: str,
+    round_num: int,
+    round_results: dict[str, dict],
+    prev_round_results: dict[str, dict],
+    active_ids: set[str],
+    verifier_state: dict,
+    verifier_history: list[dict],
+) -> dict:
+    """Run invisible observe-only Verify Agent after round N and write anomaly docs if flagged."""
+    vdir = ensure_verifier_dir(session_dir)
+    prior_findings = [f for rec in verifier_history for f in (rec.get("findings") or [])]
+    brief_text = build_verifier_brief(
+        spec, round_num, round_results, prev_round_results, active_ids, context_dir, prior_findings=prior_findings
+    )
+    brief_path = vdir / f"r{round_num}-brief.md"
+    atomic_write_text(brief_path, brief_text)
+
+    timeout = int(vcfg.get("timeout") or 180)
+    resume = bool(verifier_state.get("has_session") and verifier_state.get("can_continue") and verifier_state.get("run_dir"))
+    if resume:
+        run_dir = Path(str(verifier_state["run_dir"]))
+        cmd = [
+            sys.executable,
+            str(ask_script),
+            "--run-dir",
+            str(run_dir),
+            "--brief",
+            str(brief_path),
+            "--timeout",
+            str(timeout),
+        ]
+    else:
+        verifier_state["attempt"] = int(verifier_state.get("attempt") or 0) + 1
+        run_dir = vdir / f"run-a{verifier_state['attempt']}"
+        run_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        private_room = verifier_state.get("private_room") or make_private_verifier_room(session_dir)
+        verifier_state["private_room"] = private_room
+        cmd = [
+            sys.executable,
+            str(ask_script),
+            vcfg["provider"],
+            "--run-dir",
+            str(run_dir),
+            "--brief",
+            str(brief_path),
+            "--cwd",
+            effective_cwd,
+            "--host",
+            spec["host"],
+            "--room",
+            private_room,
+            "--timeout",
+            str(timeout),
+        ]
+        for rd in [*spec.get("read_dirs", []), str(context_dir)]:
+            cmd += ["--read", rd]
+    if vcfg.get("model"):
+        cmd += ["--model", str(vcfg["model"])]
+    if vcfg.get("effort"):
+        cmd += ["--effort", str(vcfg["effort"])]
+
+    env = child_env_for(vcfg["provider"])
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=(os.name != "nt"),
+    )
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.add(proc)
+    try:
+        stdout_text, stderr_text = proc.communicate(timeout=timeout + 60)
+    except subprocess.TimeoutExpired:
+        kill_process_tree(proc)
+        try:
+            proc.communicate(timeout=1.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        verifier_state["can_continue"] = False
+        audit_rec = {
+            "round": round_num,
+            "ok": False,
+            "provider": vcfg["provider"],
+            "model": vcfg.get("model"),
+            "verdict": "suspect",
+            "summary": f"verify-agent timed out after {timeout + 60}s",
+            "findings": [],
+            "error": f"verifier timed out after {timeout + 60}s",
+            "seconds": float(timeout + 60),
+            "usage": None,
+        }
+        record_verifier_round_docs(session_dir, spec, round_num, audit_rec, vcfg.get("incident_log"))
+        return audit_rec
+    finally:
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.discard(proc)
+
+    payload = parse_last_json(stdout_text or "")
+    if not isinstance(payload, dict):
+        verifier_state["can_continue"] = False
+        tail = (stderr_text or stdout_text or "").strip()[-240:]
+        audit_rec = {
+            "round": round_num,
+            "ok": False,
+            "provider": vcfg["provider"],
+            "model": vcfg.get("model"),
+            "verdict": "suspect",
+            "summary": "verify-agent returned invalid JSON payload",
+            "findings": [],
+            "error": f"invalid verifier output (exit {proc.returncode}): {tail}",
+            "seconds": 0.0,
+            "usage": None,
+        }
+        record_verifier_round_docs(session_dir, spec, round_num, audit_rec, vcfg.get("incident_log"))
+        return audit_rec
+
+    ok = bool(payload.get("ok"))
+    can_continue = bool(payload.get("can_continue"))
+    verifier_state["run_dir"] = payload.get("run_dir") or str(run_dir)
+    if ok:
+        verifier_state["has_session"] = True
+        verifier_state["can_continue"] = can_continue
+    else:
+        verifier_state["can_continue"] = False
+
+    ans_path = payload.get("answer") or payload.get("partial_answer")
+    ans_text = ""
+    if ans_path:
+        try:
+            ans_text = Path(ans_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            ans_text = ""
+    parsed = parse_verifier_output(ans_text) if ok else {
+        "parsed": False,
+        "verdict": "suspect",
+        "summary": sanitize_seat_error(vcfg["provider"], payload.get("error")) or "verify-agent call failed",
+        "findings": [],
+    }
+    raw_usage = payload.get("usage")
+    raw_cost = payload.get("cost_usd")
+    if raw_cost is None and isinstance(raw_usage, dict):
+        raw_cost = raw_usage.get("total_cost_usd") or raw_usage.get("cost_usd")
+    norm_u = normalize_usage(vcfg["provider"], raw_usage, cost_opt=raw_cost)
+    audit_rec = {
+        "round": round_num,
+        "ok": ok,
+        "provider": vcfg["provider"],
+        "model": payload.get("model") or vcfg.get("model"),
+        "verdict": parsed["verdict"],
+        "summary": parsed["summary"],
+        "findings": parsed["findings"],
+        "error": sanitize_seat_error(vcfg["provider"], payload.get("error")) if not ok else None,
+        "seconds": payload.get("seconds"),
+        "usage": norm_u,
+    }
+    record_verifier_round_docs(session_dir, spec, round_num, audit_rec, vcfg.get("incident_log"))
+    return audit_rec
+
+
 def render_transcript(
     spec: dict,
     session_dir: Path,
@@ -1385,6 +1578,7 @@ def _build_result_payload(
     deferred_need_user_r1: bool,
     synthesis: dict,
     outcome_reason: str | None = None,
+    verifier_summary: dict | None = None,
 ) -> dict:
     compact_history = []
     for h in history:
@@ -1429,6 +1623,7 @@ def _build_result_payload(
         "report_path": str(session_dir / "report.md"),
         "events_path": str(session_dir / "events.jsonl"),
         "result_path": str(session_dir / "result.json"),
+        "verifier": verifier_summary,
         "synthesis": synthesis,
         "seats": final_seats,
         "round_history": compact_history,
@@ -1665,6 +1860,8 @@ def _init_session_state(spec: dict, effective_room: str, effective_cwd: str) -> 
         "guidance_log": [],
         "guidance_cursor_by_seat": {},
         "delivered_round_by_seat": {},
+        "verifier_state": {"attempt": 0, "run_dir": None, "has_session": False, "can_continue": False, "private_room": None},
+        "verifier_history": [],
     }
 
 
@@ -1711,6 +1908,8 @@ def run_roundtable(
         guidance_cursor: dict[str, int] = dict(st_blob.get("guidance_cursor_by_seat") or {})
         delivered_round: dict[str, int] = {k: int(v) for k, v in (st_blob.get("delivered_round_by_seat") or {}).items()}
         pending_guidance: list[str] = list(st_blob.get("pending_guidance") or [])
+        verifier_state: dict = dict(st_blob.get("verifier_state") or {"attempt": 0, "run_dir": None, "has_session": False, "can_continue": False, "private_room": None})
+        verifier_history: list[dict] = list(st_blob.get("verifier_history") or [])
         for note in new_notes:
             if note and note not in guidance_log:
                 guidance_log.append(note)
@@ -1759,6 +1958,8 @@ def run_roundtable(
         guidance_cursor = init_blob["guidance_cursor_by_seat"]
         delivered_round = init_blob["delivered_round_by_seat"]
         pending_guidance = init_blob["pending_guidance"]
+        verifier_state = init_blob["verifier_state"]
+        verifier_history = init_blob["verifier_history"]
         drift_warnings = []
         start_round = 1
         outcome = "cap_reached"
@@ -1815,6 +2016,8 @@ def run_roundtable(
                 "guidance_log": guidance_log,
                 "guidance_cursor_by_seat": guidance_cursor,
                 "delivered_round_by_seat": delivered_round,
+                "verifier_state": verifier_state,
+                "verifier_history": verifier_history,
             },
         )
         if unacked_inbox:
@@ -2100,6 +2303,35 @@ def run_roundtable(
                 append_event(session_dir, "evidence_promoted", round=round_num, paths=new_promoted_this_round)
 
             was_cancelled = cancel_flag.exists() or _SIGNAL_CANCELLED
+            vcfg = spec.get("verify_agent")
+            if isinstance(vcfg, dict) and vcfg.get("enabled") and not was_cancelled and round_results:
+                audit_rec = invoke_verifier_round(
+                    ask_script,
+                    vcfg,
+                    spec,
+                    session_dir,
+                    context_dir,
+                    effective_cwd,
+                    round_num,
+                    round_results,
+                    history[-2]["seats"] if len(history) >= 2 else {},
+                    active_ids,
+                    verifier_state,
+                    verifier_history,
+                )
+                verifier_history.append(audit_rec)
+                append_event(
+                    session_dir,
+                    "verifier_round_finished",
+                    round=round_num,
+                    ok=bool(audit_rec.get("ok")),
+                    verdict=audit_rec.get("verdict"),
+                    findings_count=len(audit_rec.get("findings") or []),
+                    seconds=audit_rec.get("seconds"),
+                )
+                _log_progress(
+                    f"R{round_num} verify-agent verdict={audit_rec.get('verdict')} findings={len(audit_rec.get('findings') or [])}"
+                )
             uncertain_kill = (not was_cancelled) and any(
                 (not r.get("ok")) and (r.get("failure_class") == "uncertain_kill" or UNCERTAIN_KILL_MARKER in str(r.get("error") or ""))
                 for r in round_results.values()
@@ -2188,6 +2420,7 @@ def run_roundtable(
 
             concessions, nb_risks = extract_round_concessions_and_risks(spec, round_results, active_ids)
             ev_ledger = load_evidence_ledger(context_dir)
+            verifier_summary = summarize_verifier_history(spec.get("verify_agent"), verifier_history, session_dir)
             synthesis = _build_synthesis(
                 spec,
                 history,
@@ -2217,6 +2450,7 @@ def run_roundtable(
                 deferred_need_user_r1,
                 synthesis,
                 outcome_reason=outcome_reason,
+                verifier_summary=verifier_summary,
             )
             _persist_all_state()
             atomic_write_text(
@@ -2248,6 +2482,7 @@ def run_roundtable(
                     synthesis,
                     open_objs,
                     ev_ledger,
+                    verifier_summary=verifier_summary,
                 ),
             )
             atomic_write_text(session_dir / "result.json", json.dumps(result_payload, indent=2))
@@ -2263,6 +2498,7 @@ def run_roundtable(
         open_objs = extract_open_objections(spec, prev_round_results, active_ids) if prev_round_results else []
         concessions, nb_risks = extract_round_concessions_and_risks(spec, prev_round_results, active_ids) if prev_round_results else ([], [])
         ev_ledger = load_evidence_ledger(context_dir)
+        verifier_summary = summarize_verifier_history(spec.get("verify_agent"), verifier_history, session_dir)
         synthesis = _build_synthesis(
             spec,
             history,
@@ -2292,6 +2528,7 @@ def run_roundtable(
             deferred_need_user_r1,
             synthesis,
             outcome_reason=outcome_reason,
+            verifier_summary=verifier_summary,
         )
         _persist_all_state()
         if history:
@@ -2324,6 +2561,7 @@ def run_roundtable(
                 synthesis,
                 open_objs,
                 ev_ledger,
+                verifier_summary=verifier_summary,
             ),
         )
         atomic_write_text(session_dir / "result.json", json.dumps(result_payload, indent=2))
@@ -2363,9 +2601,27 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-tokens", type=int, help="Optional total non-cache token circuit breaker (input+output).")
     ap.add_argument("--max-tokens-per-seat", type=int, help="Optional per-seat non-cache token budget cap.")
     ap.add_argument("--providers", help="Comma-separated providers (e.g. codex,claude) to filter --doctor/--check.")
+    ap.add_argument("--verify-agent", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable the invisible per-round Verify Agent.")
+    ap.add_argument("--verify-provider", help="Provider for invisible Verify Agent (codex|claude|gemini).")
+    ap.add_argument("--verify-model", help="Optional model override for invisible Verify Agent.")
+    ap.add_argument("--verify-effort", help="Optional reasoning effort override for invisible Verify Agent.")
     ap.add_argument("--compact-output", action="store_true", help="Return compact stdout JSON without verbose round_history.")
     ap.add_argument("--force", action="store_true", help="Allow continuing from terminal outcomes (converged/cancelled/error).")
     args = ap.parse_args(argv)
+
+    verify_overrides: dict | None = None
+    if (
+        args.verify_agent is not None
+        or args.verify_provider is not None
+        or args.verify_model is not None
+        or args.verify_effort is not None
+    ):
+        verify_overrides = {
+            "enabled": args.verify_agent,
+            "provider": args.verify_provider,
+            "model": args.verify_model,
+            "effort": args.verify_effort,
+        }
 
     if args.presets:
         print(json.dumps(run_presets()))
@@ -2390,6 +2646,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.max_cost_usd,
                     args.max_tokens,
                     args.max_tokens_per_seat,
+                    verify_overrides=verify_overrides,
                 )
             out = run_doctor(ask_script, spec_obj, providers=providers_filter)
         elif args.check:
@@ -2466,6 +2723,13 @@ def main(argv: list[str] | None = None) -> int:
                         spec_obj["max_tokens"] = _parse_optional_positive_int(args.max_tokens, "max_tokens", minimum=100)
                     if args.max_tokens_per_seat is not None:
                         spec_obj["max_tokens_per_seat"] = _parse_optional_positive_int(args.max_tokens_per_seat, "max_tokens_per_seat", minimum=100)
+                    if verify_overrides is not None:
+                        try:
+                            spec_obj["verify_agent"] = normalize_verify_agent(
+                                spec_obj.get("verify_agent"), spec_obj.get("seats") or [], cli_overrides=verify_overrides
+                            )
+                        except ValueError as exc:
+                            raise RoundtableError(str(exc)) from exc
                     if len(st_blob["history"]) >= spec_obj["max_rounds"]:
                         raise RoundtableError(f"session already at max_rounds ({spec_obj['max_rounds']})")
                     atomic_write_text(sess_dir / "spec.json", json.dumps(spec_obj, indent=2))
@@ -2493,6 +2757,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.max_cost_usd,
                 args.max_tokens,
                 args.max_tokens_per_seat,
+                verify_overrides=verify_overrides,
             )
             if args.prepare:
                 sdir = _claim_session_dir(spec, Path(args.out_dir) if args.out_dir else None)
@@ -2550,6 +2815,15 @@ def main(argv: list[str] | None = None) -> int:
             "result_path": out.get("result_path"),
             "report_path": out.get("report_path"),
             "transcript": out.get("transcript"),
+            "verifier": (
+                {
+                    k: (out.get("verifier") or {}).get(k)
+                    for k in ("enabled", "provider", "model", "rounds_audited", "verdict", "findings_count", "incidents_path", "global_incidents_path")
+                    if (out.get("verifier") or {}).get(k) is not None
+                }
+                if isinstance(out.get("verifier"), dict) and out["verifier"].get("enabled")
+                else None
+            ),
             "seats": slim_seats,
             "synthesis": synth,
             "events_tail": out.get("events_tail"),
