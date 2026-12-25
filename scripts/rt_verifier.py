@@ -40,8 +40,54 @@ PROVIDER_ALIASES = {
     "claude": "claude",
     "anthropic": "claude",
 }
-VERIFIER_VERDICTS = ("clean", "suspect", "violation")
+VERIFIER_VERDICTS = ("clean", "suspect", "violation", "error")
+VERIFIER_BEHAVIORAL_VERDICTS = ("suspect", "violation")
 VERIFIER_SEVERITIES = ("low", "medium", "high")
+_QUOTA_OR_PERM_PATTERNS = (
+    "resource_exhausted",
+    "quota reached",
+    "individual quota",
+    "code 429",
+    "rate limit",
+    "too many requests",
+    "resets in",
+    "unknown seat",
+    "not logged in",
+    "not signed in",
+    "please run /login",
+    "auth failed",
+    "authentication",
+    "invalid model",
+    "permission denied",
+    "command not found",
+    "ask.py not found",
+)
+
+
+def is_verifier_quota_or_permanent_error(error: object) -> bool:
+    """Detect quota exhaustion or permanent CLI/auth failures that should pause retries."""
+    low = str(error or "").lower()
+    return any(pat in low for pat in _QUOTA_OR_PERM_PATTERNS)
+
+
+def verifier_contention_warning(spec: dict) -> str | None:
+    """Warn if verify_agent shares a quota-constrained provider with active council seats."""
+    vcfg = spec.get("verify_agent")
+    if not isinstance(vcfg, dict) or not vcfg.get("enabled"):
+        return None
+    vprov = str(vcfg.get("provider") or "")
+    same_seats = [s["id"] for s in (spec.get("seats") or []) if s.get("provider") == vprov]
+    if vprov == "gemini" and same_seats:
+        return (
+            f"verify_agent shares provider 'gemini' with {len(same_seats)} council seat(s) "
+            f"({', '.join(same_seats)}); shared agy quota may hit 429 in multi-round debates"
+        )
+    if len(same_seats) >= 2:
+        return (
+            f"verify_agent shares provider '{vprov}' with {len(same_seats)} council seats "
+            f"({', '.join(same_seats)}); consider using an unshared provider to avoid rate limits"
+        )
+    return None
 VERIFIER_PATTERNS = (
     "cheating",
     "fabrication",
@@ -294,7 +340,7 @@ def parse_verifier_output(text: str) -> dict:
         }
 
     raw_verdict = str(obj.get("verdict") or "clean").strip().lower()
-    verdict = raw_verdict if raw_verdict in VERIFIER_VERDICTS else "suspect"
+    verdict = raw_verdict if raw_verdict in ("clean", "suspect", "violation") else "suspect"
     summary = re.sub(r"\s+", " ", str(obj.get("summary") or "").strip())[:400]
 
     clean_findings: list[dict] = []
@@ -350,9 +396,11 @@ def record_verifier_round_docs(
     _chmod_private_file(audit_path)
 
     findings = audit_record.get("findings") or []
-    verdict = audit_record.get("verdict") or "clean"
+    verdict = str(audit_record.get("verdict") or "clean").strip().lower()
     ok = bool(audit_record.get("ok", True))
-    if not findings and verdict == "clean" and ok:
+    # Infrastructure/quota errors (ok=False without behavioral findings) belong in rN-audit.json
+    # and report warnings, NOT in the behavioral misconduct ledger (incidents.md).
+    if not ok or (not findings and verdict not in VERIFIER_BEHAVIORAL_VERDICTS):
         return audit_path, None
 
     seat_meta = {s["id"]: s for s in spec.get("seats", [])}
@@ -420,12 +468,26 @@ def summarize_verifier_history(
     all_findings: list[dict] = []
     metered_usd = 0.0
     budget_tokens = 0
+    errors_count = 0
+    skipped_count = 0
+    last_error: str | None = None
     for rec in verifier_history:
-        v = str(rec.get("verdict") or "clean")
+        v = str(rec.get("verdict") or ("clean" if rec.get("ok", True) else "error"))
+        if not rec.get("ok", True) and not rec.get("findings"):
+            v = "error"
         if v in counts:
             counts[v] += 1
+        if not rec.get("ok", True):
+            errors_count += 1
+            if rec.get("skipped"):
+                skipped_count += 1
+            if rec.get("error"):
+                last_error = str(rec["error"])
         for f in (rec.get("findings") or []):
             all_findings.append({"round": rec.get("round"), **f})
+        # Never count usage on failed runs (e.g., ask.py returning prior session cumulative tokens on failed resume).
+        if not rec.get("ok", True):
+            continue
         usage = rec.get("usage")
         if isinstance(usage, dict):
             if usage.get("cost_usd") is not None:
@@ -439,7 +501,14 @@ def summarize_verifier_history(
                 except (TypeError, ValueError):
                     pass
 
-    worst = "violation" if counts["violation"] else ("suspect" if counts["suspect"] else "clean")
+    if counts["violation"]:
+        worst = "violation"
+    elif counts["suspect"]:
+        worst = "suspect"
+    elif counts["clean"]:
+        worst = "clean"
+    else:
+        worst = "error"
     inc_path = session_dir / "verifier" / "incidents.md"
     return {
         "enabled": True,
@@ -447,11 +516,15 @@ def summarize_verifier_history(
         "provider": verifier_cfg.get("provider"),
         "model": verifier_cfg.get("model"),
         "effort": verifier_cfg.get("effort"),
-        "rounds_audited": len(verifier_history),
+        "rounds_audited": sum(1 for r in verifier_history if not r.get("skipped")),
+        "rounds_attempted": len(verifier_history),
         "verdict": worst,
         "verdict_counts": counts,
         "findings_count": len(all_findings),
         "findings": all_findings,
+        "errors_count": errors_count,
+        "skipped_count": skipped_count,
+        "last_error": last_error,
         "incidents_path": str(inc_path) if inc_path.is_file() else None,
         "global_incidents_path": verifier_cfg.get("incident_log") if inc_path.is_file() else None,
         "total_cost_usd": round(metered_usd, 6),

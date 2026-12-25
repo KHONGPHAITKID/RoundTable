@@ -77,11 +77,13 @@ from rt_verifier import (  # noqa: E402
     build_verifier_brief,
     ensure_verifier_dir,
     is_protected_verifier_path,
+    is_verifier_quota_or_permanent_error,
     make_private_verifier_room,
     normalize_verify_agent,
     parse_verifier_output,
     record_verifier_round_docs,
     summarize_verifier_history,
+    verifier_contention_warning,
 )
 
 _ACTIVE_PROCS_LOCK = threading.Lock()
@@ -1325,7 +1327,7 @@ def invoke_verifier_round(
             "ok": False,
             "provider": vcfg["provider"],
             "model": vcfg.get("model"),
-            "verdict": "suspect",
+            "verdict": "error",
             "summary": f"verify-agent timed out after {timeout + 60}s",
             "findings": [],
             "error": f"verifier timed out after {timeout + 60}s",
@@ -1342,15 +1344,18 @@ def invoke_verifier_round(
     if not isinstance(payload, dict):
         verifier_state["can_continue"] = False
         tail = (stderr_text or stdout_text or "").strip()[-240:]
+        err_txt = f"invalid verifier output (exit {proc.returncode}): {tail}"
+        if is_verifier_quota_or_permanent_error(err_txt):
+            verifier_state["disabled_reason"] = err_txt[:220]
         audit_rec = {
             "round": round_num,
             "ok": False,
             "provider": vcfg["provider"],
             "model": vcfg.get("model"),
-            "verdict": "suspect",
+            "verdict": "error",
             "summary": "verify-agent returned invalid JSON payload",
             "findings": [],
-            "error": f"invalid verifier output (exit {proc.returncode}): {tail}",
+            "error": err_txt,
             "seconds": 0.0,
             "usage": None,
         }
@@ -1373,17 +1378,20 @@ def invoke_verifier_round(
             ans_text = Path(ans_path).read_text(encoding="utf-8", errors="replace")
         except OSError:
             ans_text = ""
+    clean_err = sanitize_seat_error(vcfg["provider"], payload.get("error")) if not ok else None
+    if not ok and is_verifier_quota_or_permanent_error(clean_err):
+        verifier_state["disabled_reason"] = str(clean_err)[:220]
     parsed = parse_verifier_output(ans_text) if ok else {
         "parsed": False,
-        "verdict": "suspect",
-        "summary": sanitize_seat_error(vcfg["provider"], payload.get("error")) or "verify-agent call failed",
+        "verdict": "error",
+        "summary": clean_err or "verify-agent call failed",
         "findings": [],
     }
-    raw_usage = payload.get("usage")
-    raw_cost = payload.get("cost_usd")
-    if raw_cost is None and isinstance(raw_usage, dict):
+    raw_usage = payload.get("usage") if ok else None
+    raw_cost = (payload.get("cost_usd") if ok else None)
+    if ok and raw_cost is None and isinstance(raw_usage, dict):
         raw_cost = raw_usage.get("total_cost_usd") or raw_usage.get("cost_usd")
-    norm_u = normalize_usage(vcfg["provider"], raw_usage, cost_opt=raw_cost)
+    norm_u = normalize_usage(vcfg["provider"], raw_usage, cost_opt=raw_cost) if ok else None
     audit_rec = {
         "round": round_num,
         "ok": ok,
@@ -1392,7 +1400,7 @@ def invoke_verifier_round(
         "verdict": parsed["verdict"],
         "summary": parsed["summary"],
         "findings": parsed["findings"],
-        "error": sanitize_seat_error(vcfg["provider"], payload.get("error")) if not ok else None,
+        "error": clean_err,
         "seconds": payload.get("seconds"),
         "usage": norm_u,
     }
@@ -1717,6 +1725,11 @@ def run_doctor(ask_script: Path, spec: dict | None = None, providers: list[str] 
             pass
 
     ok = ask_script.is_file() and bool(checks) and all(v["installed"] for v in checks.values()) and not path_issues
+    warnings: list[str] = []
+    if spec:
+        vwarn = verifier_contention_warning(spec)
+        if vwarn:
+            warnings.append(vwarn)
     return {
         "ok": ok,
         "any_ok": any(v["installed"] for v in checks.values()),
@@ -1725,6 +1738,7 @@ def run_doctor(ask_script: Path, spec: dict | None = None, providers: list[str] 
         "ask_capabilities": ask_capabilities,
         "providers": checks,
         "path_issues": path_issues,
+        **({"warnings": warnings} if warnings else {}),
     }
 
 
@@ -1911,6 +1925,7 @@ def run_roundtable(
         delivered_round: dict[str, int] = {k: int(v) for k, v in (st_blob.get("delivered_round_by_seat") or {}).items()}
         pending_guidance: list[str] = list(st_blob.get("pending_guidance") or [])
         verifier_state: dict = dict(st_blob.get("verifier_state") or {"attempt": 0, "run_dir": None, "has_session": False, "can_continue": False, "private_room": None})
+        verifier_state["disabled_reason"] = None
         verifier_history: list[dict] = list(st_blob.get("verifier_history") or [])
         for note in new_notes:
             if note and note not in guidance_log:
@@ -2029,6 +2044,9 @@ def run_roundtable(
     _log_progress(
         f"session={session_dir.name} room={effective_room} mode={spec['mode']} seats={len(spec['seats'])} round={start_round}..{spec['max_rounds']}"
     )
+    vwarn = verifier_contention_warning(spec)
+    if vwarn:
+        _log_progress(f"WARN {vwarn}")
 
     result_payload: dict = {}
     new_promoted_this_round: list[str] = []
@@ -2307,33 +2325,58 @@ def run_roundtable(
             was_cancelled = cancel_flag.exists() or _SIGNAL_CANCELLED
             vcfg = spec.get("verify_agent")
             if isinstance(vcfg, dict) and vcfg.get("enabled") and not was_cancelled and round_results:
-                audit_rec = invoke_verifier_round(
-                    ask_script,
-                    vcfg,
-                    spec,
-                    session_dir,
-                    context_dir,
-                    effective_cwd,
-                    round_num,
-                    round_results,
-                    history[-2]["seats"] if len(history) >= 2 else {},
-                    active_ids,
-                    verifier_state,
-                    verifier_history,
-                )
-                verifier_history.append(audit_rec)
-                append_event(
-                    session_dir,
-                    "verifier_round_finished",
-                    round=round_num,
-                    ok=bool(audit_rec.get("ok")),
-                    verdict=audit_rec.get("verdict"),
-                    findings_count=len(audit_rec.get("findings") or []),
-                    seconds=audit_rec.get("seconds"),
-                )
-                _log_progress(
-                    f"R{round_num} verify-agent verdict={audit_rec.get('verdict')} findings={len(audit_rec.get('findings') or [])}"
-                )
+                disabled_why = verifier_state.get("disabled_reason")
+                if disabled_why:
+                    audit_rec = {
+                        "round": round_num,
+                        "ok": False,
+                        "skipped": True,
+                        "provider": vcfg["provider"],
+                        "model": vcfg.get("model"),
+                        "verdict": "error",
+                        "summary": f"verify-agent skipped after earlier lockout: {disabled_why}",
+                        "findings": [],
+                        "error": f"skipped after earlier quota/permanent error: {disabled_why}",
+                        "seconds": 0.0,
+                        "usage": None,
+                    }
+                    record_verifier_round_docs(session_dir, spec, round_num, audit_rec, vcfg.get("incident_log"))
+                    verifier_history.append(audit_rec)
+                    append_event(
+                        session_dir,
+                        "verifier_round_skipped",
+                        round=round_num,
+                        reason=disabled_why,
+                    )
+                    _log_progress(f"R{round_num} verify-agent skipped (earlier quota/permanent error)")
+                else:
+                    audit_rec = invoke_verifier_round(
+                        ask_script,
+                        vcfg,
+                        spec,
+                        session_dir,
+                        context_dir,
+                        effective_cwd,
+                        round_num,
+                        round_results,
+                        history[-2]["seats"] if len(history) >= 2 else {},
+                        active_ids,
+                        verifier_state,
+                        verifier_history,
+                    )
+                    verifier_history.append(audit_rec)
+                    append_event(
+                        session_dir,
+                        "verifier_round_finished",
+                        round=round_num,
+                        ok=bool(audit_rec.get("ok")),
+                        verdict=audit_rec.get("verdict"),
+                        findings_count=len(audit_rec.get("findings") or []),
+                        seconds=audit_rec.get("seconds"),
+                    )
+                    _log_progress(
+                        f"R{round_num} verify-agent verdict={audit_rec.get('verdict')} findings={len(audit_rec.get('findings') or [])}"
+                    )
             uncertain_kill = (not was_cancelled) and any(
                 (not r.get("ok")) and (r.get("failure_class") == "uncertain_kill" or UNCERTAIN_KILL_MARKER in str(r.get("error") or ""))
                 for r in round_results.values()
@@ -2820,7 +2863,7 @@ def main(argv: list[str] | None = None) -> int:
             "verifier": (
                 {
                     k: (out.get("verifier") or {}).get(k)
-                    for k in ("enabled", "provider", "model", "rounds_audited", "verdict", "findings_count", "incidents_path", "global_incidents_path")
+                    for k in ("enabled", "provider", "model", "rounds_audited", "verdict", "findings_count", "errors_count", "skipped_count", "last_error", "incidents_path", "global_incidents_path")
                     if (out.get("verifier") or {}).get(k) is not None
                 }
                 if isinstance(out.get("verifier"), dict) and out["verifier"].get("enabled")

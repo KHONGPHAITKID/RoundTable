@@ -22,7 +22,7 @@ Skip only sub-steps already answered explicitly by the user; ask missing sub-ste
 4. **1d. Max rounds (`5` default, up to `15`):**
    Ask how many rounds to allow (`5` default, `1–15`; debate stops early as soon as unanimous convergence, stall, or user decision triggers).
 5. **1e. Invisible Verify Agent (optional, off by default):**
-   Ask whether to enable an **invisible per-round Verify Agent** (`off` by default, or `on` with a chosen provider/model; CLI `--verify-agent --verify-provider <p>`). Observe-only: runs after each round to detect cheating, fabrication, prompt injection, or coercion/provocation without real debate, writes incident docs (`verifier/incidents.md` + `~/.council/verifier-incidents.md`), and is completely hidden and access-blocked from all council seats.
+   Ask whether to enable an **invisible per-round Verify Agent** (`off` by default, or `on` with a chosen provider/model; CLI `--verify-agent --verify-provider <p>`). Prefer a provider with spare quota (not one already holding `gemini` or multiple seats). Observe-only: runs after each round to detect cheating, fabrication, prompt injection, or coercion/provocation without real debate, writes incident docs (`verifier/incidents.md` + `~/.council/verifier-incidents.md`), and is completely hidden and access-blocked from all council seats.
 
 ## Step 2 — Preflight & prepare spec
 

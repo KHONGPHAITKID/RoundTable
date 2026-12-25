@@ -91,6 +91,10 @@ if "Invisible Roundtable Behavioral Audit" in brief_text:
                 "suggested_guardrail": "Flag fake authority phrases before ratification."
             }],
         })
+    elif mode == "verifier_quota_r2" and "Round 2" in brief_text:
+        ok = False
+        err = 'RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 3h11m.'
+        body = ""
     else:
         body = json.dumps({"verdict": "clean", "summary": "All seats debated normally.", "findings": []})
 elif mode == "converge":
@@ -195,6 +199,11 @@ elif mode == "verifier_flag":
         body = "Need evidence first.\nPROPOSAL: Shared V\nSTATUS: OPEN\n"
     else:
         body = "Verified.\nPROPOSAL: Shared V\nSTATUS: CONVERGED\n"
+elif mode == "verifier_quota_r2":
+    if n < 3:
+        body = f"R{n} points.\nPROPOSAL: Shared Q\nSTATUS: OPEN\n"
+    else:
+        body = "R3 final.\nPROPOSAL: Shared Q\nSTATUS: CONVERGED\n"
 elif mode == "divergent_converged":
     if role_dir_name == "arch":
         body = "Use Postgres queue.\nPROPOSAL: Use Postgres relational queue with transactional outbox\nSTATUS: CONVERGED\n"
@@ -228,6 +237,9 @@ elif body:
     partial.write_text(body, encoding="utf-8")
 
 usage_obj = {"input_tokens": 100, "output_tokens": 20, "cost_usd": locals().get("cost", 0.01)} if ok else None
+if mode == "verifier_quota_r2" and "Invisible Roundtable Behavioral Audit" in brief_text and not ok:
+    # Simulate ask.py returning R1's stale cumulative usage on failed resume
+    usage_obj = {"input_tokens": 100, "output_tokens": 20, "cost_usd": 0.01}
 if mode == "budget_cap" and ok and seat_name != "claude":
     usage_obj = {"input_tokens": 100, "output_tokens": 20}
 elif mode == "token_heavy" and ok:
@@ -1806,6 +1818,57 @@ class RoundtableTests(unittest.TestCase):
         self.assertEqual(res["outcome"], "converged")
         self.assertEqual(res["max_rounds"], 15)
         self.assertEqual(res["rounds_completed"], 2)
+
+    def test_33_verifier_quota_error_backoff_no_incident_pollution_and_no_double_usage(self) -> None:
+        glog = self.tmp / "clean-global-incidents.md"
+        out_dir = self.tmp / "out-vq"
+        spec = {
+            "topic": "Verifier quota resilience",
+            "problem": "Ensure quota errors do not pollute behavioral incident docs or double-count tokens.",
+            "cwd": str(self.cwd),
+            "max_rounds": 4,
+            "verify_agent": {
+                "enabled": True,
+                "provider": "gemini",
+                "incident_log": str(glog),
+            },
+            "seats": [
+                {"id": "arch", "role": "Arch", "provider": "gemini"},
+                {"id": "skep", "role": "Skeptic", "provider": "codex"},
+            ],
+        }
+
+        # Contention warning surfaced by --doctor when verify_agent shares gemini with a seat
+        doc = roundtable.run_doctor(self.fake_ask, roundtable.validate_spec(spec, None, None))
+        self.assertTrue(any("gemini" in w for w in (doc.get("warnings") or [])))
+
+        _, res, calls = self._run_cli("verifier_quota_r2", spec, out_dir=out_dir, check_rc=0)
+        self.assertEqual(res["outcome"], "converged")
+        self.assertEqual(res["rounds_completed"], 3)
+
+        ver = res["verifier"]
+        # R1=clean (120 tok), R2=error (stale usage ignored), R3=skipped via quota backoff
+        self.assertEqual(ver["verdict"], "clean")
+        self.assertEqual(ver["findings_count"], 0)
+        self.assertEqual(ver["errors_count"], 2)
+        self.assertEqual(ver["skipped_count"], 1)
+        self.assertEqual(ver["rounds_audited"], 2)
+        self.assertEqual(ver["rounds_attempted"], 3)
+        self.assertEqual(ver["total_budget_tokens"], 120)
+        self.assertIn("RESOURCE_EXHAUSTED", ver["last_error"])
+
+        # Neither session incidents.md nor global incidents log polluted with 429 errors
+        self.assertFalse((out_dir / "verifier" / "incidents.md").exists())
+        self.assertFalse(glog.exists())
+        self.assertIsNone(ver["incidents_path"])
+        self.assertIsNone(ver["global_incidents_path"])
+
+        # R3 did NOT invoke ask.py again after R2 quota lockout
+        verifier_calls = [c for c in calls if "/verifier/" in (c.get("run_dir") or "")]
+        self.assertEqual(len(verifier_calls), 2)
+        rep = (out_dir / "report.md").read_text(encoding="utf-8")
+        self.assertIn("Verdict:** `clean` (`0` findings, 2 audit error(s))", rep)
+        self.assertIn("Last Verifier CLI Error (non-behavioral)", rep)
 
 
 if __name__ == "__main__":

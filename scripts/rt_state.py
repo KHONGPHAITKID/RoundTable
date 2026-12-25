@@ -928,6 +928,8 @@ def render_report(
     if budget.get("unknown_usage"):
         lines.append(f"- **Unknown Usage Seats:** {', '.join(cost.get('unknown_usage_seats') or [])}")
     if isinstance(verifier_summary, dict) and verifier_summary.get("enabled"):
+        err_cnt = int(verifier_summary.get("errors_count") or 0)
+        err_note = f", {err_cnt} audit error(s)" if err_cnt else ""
         lines += [
             "",
             "## Verifier Audit (Invisible Observe-Only)",
@@ -935,8 +937,10 @@ def render_report(
             + (f" / `{verifier_summary['model']}`" if verifier_summary.get("model") else "")
             + f" | **Rounds Audited:** {verifier_summary.get('rounds_audited', 0)}"
             + f" | **Verdict:** `{verifier_summary.get('verdict', 'clean')}`"
-            + f" (`{verifier_summary.get('findings_count', 0)}` findings)",
+            + f" (`{verifier_summary.get('findings_count', 0)}` findings{err_note})",
         ]
+        if verifier_summary.get("last_error"):
+            lines.append(f"- **Last Verifier CLI Error (non-behavioral):** `{str(verifier_summary['last_error'])[:220]}`")
         if verifier_summary.get("incidents_path"):
             lines.append(f"- **Session Incident Doc (blocked from seats):** `{verifier_summary['incidents_path']}`")
         if verifier_summary.get("global_incidents_path"):

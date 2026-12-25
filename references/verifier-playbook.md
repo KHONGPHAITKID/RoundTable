@@ -26,9 +26,9 @@ The **Verify Agent** (`verify_agent` in `spec.json`, or `--verify-agent` CLI fla
 
 ## Where Incident Docs Are Saved
 
-- **Per-round machine audit:** `<session_dir>/verifier/r<N>-audit.json`
-- **Per-session incident doc:** `<session_dir>/verifier/incidents.md` (created whenever `verdict != "clean"` or `findings` is non-empty)
-- **Global cross-session ledger:** `~/.council/verifier-incidents.md` (append-only; ideal for reviewing recurring patterns across providers/models and designing deterministic enforcement rules later)
+- **Per-round machine audit:** `<session_dir>/verifier/r<N>-audit.json` (records `clean`, `suspect`, `violation`, or `error` on CLI/quota failures).
+- **Per-session incident doc:** `<session_dir>/verifier/incidents.md` (created only for real behavioral verdicts/findings `suspect`/`violation`, never polluted by CLI outage or 429 quota errors).
+- **Global cross-session ledger:** `~/.council/verifier-incidents.md` (append-only behavioral ledger; quota/permanent CLI failures set `verdict: "error"`, ignore stale resume usage, and back off cleanly for the rest of the run).
 - **CLI summary:** Surface via `result.json` (`"verifier"` block), `report.md` (`## Verifier Audit`), and `--compact-output`.
 
 ## Using Collected Incidents for Future Improvements
