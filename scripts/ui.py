@@ -1031,6 +1031,7 @@ def load_roundtable(rt_dir: Path, include_content: bool) -> dict | None:
             "problem": spec.get("problem") or "",
             "transcript": trans_text,
             "transcript_truncated": trans_trunc,
+            "synthesis": result.get("synthesis"),
             "activity_stream": activity_stream,
             "activity_total": activity_total,
             "activity_truncated": activity_truncated,

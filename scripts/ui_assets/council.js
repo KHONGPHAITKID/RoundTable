@@ -55,7 +55,7 @@
     const s = String(status || "").toUpperCase();
     if (s === "RUNNING") return "is-doing";
     if (s === "CONVERGED" || s === "APPROVED" || s === "DONE") return "is-ok";
-    if (s === "NEED_USER" || s === "REVISE" || s === "DIVIDED" || s === "PAUSED_USER_NOTES" || s === "CAP_REACHED") return "is-warn";
+    if (s === "NEED_USER" || s === "REVISE" || s === "DIVIDED" || s === "PAUSED_USER_NOTES" || s === "CAP_REACHED" || s === "STALLED") return "is-warn";
     if (s === "ERROR" || s === "BLOCKED" || s === "DROPPED") return "is-signal";
     return "is-src";
   }
@@ -77,6 +77,7 @@
       DROPPED: "Timed Out",
       RUNNING: "Working",
       CAP_REACHED: "Max Rounds",
+      STALLED: "Stalled",
       PAUSED_USER_NOTES: "Paused (Note)",
       ERROR: "Error",
       DONE: "Done",
@@ -371,6 +372,12 @@
         desc: "The agents still have differing viewpoints. Compare each agent's final recommendation below."
       };
     }
+    if (outcome === "STALLED") {
+      return {
+        headline: "Stopped Early — Agents Stopped Moving (Stalled)",
+        desc: "Two peer rounds passed without changes in positions. Compare each agent's recommendation below or leave a note to steer them."
+      };
+    }
     if (outcome === "PAUSED_USER_NOTES") {
       return {
         headline: "Paused — Note Received",
@@ -573,6 +580,10 @@
       `;
     }).join("");
 
+    const divWarn = d.synthesis?.proposal_divergence_warning
+      ? `<div class="stale-callout is-warn">${escapeHtml(d.synthesis.proposal_divergence_warning)}</div>`
+      : "";
+
     return `
       <div class="rt-hero ${hCls}">
         <div class="rt-hero-top">
@@ -586,6 +597,7 @@
           </div>
         </div>
         <div class="rt-hero-desc">${escapeHtml(nar.desc)}</div>
+        ${divWarn}
         ${proposalsHtml}
         ${problemCard}
       </div>

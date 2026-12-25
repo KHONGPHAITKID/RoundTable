@@ -88,6 +88,30 @@ elif mode == "claude_timeout_stderr":
         body = ""
     else:
         body = f"R{n} ok.\nPROPOSAL: Plan C\nSTATUS: {'OPEN' if 'Round 1 (Blind)' in brief_text else 'CONVERGED'}\n"
+elif mode == "stalled_debate":
+    body = "Still disagreeing with peer.\nPROPOSAL: Separate option for " + role_dir_name + "\nSTATUS: OPEN\n"
+elif mode == "selective_ratify":
+    if "Round 1 (Blind)" in brief_text:
+        body = f"R1 {role_dir_name}.\nPROPOSAL: Plan S\nSTATUS: OPEN\n"
+    elif "Round 2" in brief_text:
+        if role_dir_name == "arch":
+            body = "Ready.\nPROPOSAL: Plan S\nSTATUS: CONVERGED\n"
+        else:
+            body = "Wait.\nPROPOSAL: Plan S\nSTATUS: OPEN\n"
+    else:
+        body = f"R3 {role_dir_name}.\nPROPOSAL: Plan S\nSTATUS: CONVERGED\n"
+elif mode == "partial_salvage":
+    if seat_name == "codex" and "Round 1 (Blind)" in brief_text:
+        ok = False
+        err = "timed out after 60 s and was killed"
+        body = "PARTIAL_INSIGHT: Redis TTL race at cache.py:42\nSTATUS: CONVERGED\n"
+    elif "Round 1 (Blind)" in brief_text:
+        body = "R1 from peer.\nEVIDENCE: `sample.py:1`\nPROPOSAL: Plan P\nSTATUS: OPEN\n"
+    else:
+        body = "R2 done.\nPROPOSAL: Plan P\nSTATUS: CONVERGED\n"
+elif mode == "budget_cap":
+    cost = 2.0 * n if seat_name == "claude" else 0.0
+    body = f"R{n} analysis.\nPROPOSAL: Plan B\nSTATUS: OPEN\n"
 elif mode == "unconfirmed_resume":
     if n == 1:
         body = "R1 analysis.\nPROPOSAL: Plan A\nSTATUS: OPEN\n"
@@ -155,8 +179,15 @@ else:
     body = "Default.\nPROPOSAL: Default\nSTATUS: OPEN\n"
 
 ans = rd / f"r{n}-answer.md"
+partial = rd / f"r{n}-partial.md"
 if ok:
     ans.write_text(body, encoding="utf-8")
+elif body:
+    partial.write_text(body, encoding="utf-8")
+
+usage_obj = {"input_tokens": 100, "output_tokens": 20, "cost_usd": locals().get("cost", 0.01)} if ok else None
+if mode == "budget_cap" and ok and seat_name != "claude":
+    usage_obj = {"input_tokens": 100, "output_tokens": 20}
 
 print(json.dumps({
     "ok": ok,
@@ -164,12 +195,12 @@ print(json.dumps({
     "round": n,
     "run_dir": str(rd),
     "answer": str(ans) if ok else None,
-    "partial_answer": None,
+    "partial_answer": str(partial) if (not ok and body) else None,
     "can_continue": can_continue if ok else False,
     "model": f"fake-{seat_name}",
     "model_source": "fake",
     "seconds": 0.1,
-    "usage": {"input_tokens": 100, "output_tokens": 20, "cost_usd": 0.01} if ok else None,
+    "usage": usage_obj,
     "user_notes": notes,
     "warning": None,
     "error": err,
@@ -350,6 +381,11 @@ class RoundtableTests(unittest.TestCase):
             with self.assertRaises(roundtable.RoundtableError):
                 roundtable.validate_spec({"problem": "x", "cwd": bad_cwd, "seats": base_seats}, None, None)
 
+        # docs/general modes allow omitted cwd cleanly
+        docs_spec = roundtable.validate_spec({"problem": "Review RFC", "mode": "docs", "seats": base_seats}, None, None)
+        self.assertEqual(docs_spec["mode"], "docs")
+        self.assertIsNone(docs_spec["cwd"])
+
         # Reject broad read_dirs
         with self.assertRaises(roundtable.RoundtableError):
             roundtable.validate_spec(
@@ -445,7 +481,7 @@ class RoundtableTests(unittest.TestCase):
         self.assertEqual(res3["dropped_seats"][0]["id"], "ops")
         self.assertEqual(res3["rounds_completed"], 2)
 
-        # 2-seat panel: codex fails twice -> <2 active -> error
+        # 2-seat panel: codex fails with permanent 'auth failed' -> drops below 2 -> error
         spec2 = {
             "topic": "Drop below 2",
             "problem": "Error cleanly.",
@@ -460,6 +496,7 @@ class RoundtableTests(unittest.TestCase):
         self.assertFalse(res2["ok"])
         self.assertEqual(res2["outcome"], "error")
         self.assertTrue(res2["degraded"])
+        self.assertEqual(res2["dropped_seats"][0]["failure_class"], "permanent")
 
         # Uncertain kill halts immediately on Round 1
         _, res_kill, _ = self._run_cli("uncertain_kill", spec2, out_dir=self.tmp / "ukill", check_rc=1)
@@ -695,6 +732,203 @@ class RoundtableTests(unittest.TestCase):
         chk = roundtable.run_check(self.fake_ask, 30)
         self.assertTrue(chk["ok"])
         self.assertEqual(chk["available_providers"], ["gemini", "codex", "claude"])
+
+    def test_14_presets_doctor_and_claude_effort_default(self) -> None:
+        proc = subprocess.run([sys.executable, str(SCRIPT_PATH), "--presets"], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0)
+        presets = json.loads(proc.stdout)
+        self.assertTrue(presets["ok"])
+        self.assertGreaterEqual(len(presets["presets"]), 4)
+
+        spec = roundtable.validate_spec(
+            {
+                "problem": "Check effort default",
+                "mode": "general",
+                "seats": [
+                    {"id": "c1", "role": "Claude Default", "provider": "claude"},
+                    {"id": "c2", "role": "Claude Explicit", "provider": "claude", "effort": "high"},
+                ],
+            },
+            None,
+            None,
+        )
+        self.assertEqual(spec["seats"][0]["effort"], "medium")
+        self.assertEqual(spec["seats"][0]["effort_source"], "defaulted")
+        self.assertEqual(spec["seats"][1]["effort"], "high")
+        self.assertEqual(spec["seats"][1]["effort_source"], "user")
+
+        doc = roundtable.run_doctor(self.fake_ask, spec)
+        self.assertIn("providers", doc)
+        self.assertIn("claude", doc["providers"])
+
+    def test_15_prepare_evidence_pack_and_path_promotion(self) -> None:
+        spec_raw = {
+            "topic": "Prepare pack test",
+            "problem": "Test context_pack and R1 path promotion.",
+            "cwd": str(self.cwd),
+            "context_files": [str(self.cwd / "sample.py")],
+            "extra_context": "X" * 13000 + "TAIL_END_MARKER",
+            "max_rounds": 2,
+            "seats": [
+                {"id": "arch", "role": "Architect", "provider": "gemini"},
+                {"id": "skep", "role": "Skeptic", "provider": "codex"},
+            ],
+        }
+        prep_dir = self.tmp / "prep-out"
+        p = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--ask-script", str(self.fake_ask), "--prepare", "--out-dir", str(prep_dir), "--spec", "-"],
+            input=json.dumps(spec_raw),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        pack_file = prep_dir / "context" / "context_pack.md"
+        self.assertTrue(pack_file.is_file())
+        self.assertIn("TAIL_END_MARKER", pack_file.read_text(encoding="utf-8"))
+
+        # Full run promotes cited path in R1 partial/answer cleanly
+        (self.cwd / "extra.py").write_text("y = 2\n", encoding="utf-8")
+        res_prom = roundtable.promote_evidence_paths(
+            roundtable.validate_spec(spec_raw, None, None),
+            {"skep": {"ok": True, "answer_text": "Found bug in `extra.py:1`."}},
+            prep_dir / "context",
+            [],
+        )
+        self.assertEqual(res_prom, [str((self.cwd / "extra.py").resolve())])
+        self.assertTrue((prep_dir / "context" / "evidence_paths.md").is_file())
+
+    def test_16_structured_deltas_and_partial_salvage(self) -> None:
+        raw_peer = (
+            "Detailed intro " * 80
+            + "\nOBJECTIONS:\n- Token TTL race condition when clock drifts\nCONCESSIONS:\n- Keep SQLite store\nEVIDENCE:\n- `sample.py:1`\n"
+            + "PROPOSAL: Add monotonic clock guard\nSTATUS: OPEN\n"
+        )
+        delta = roundtable.format_peer_delta("Skeptic", "OPEN", "Add monotonic clock guard", raw_peer, max_chars=900)
+        self.assertLessEqual(len(delta), 960)
+        self.assertIn("Token TTL race condition", delta)
+        self.assertIn("STATUS: OPEN", delta)
+
+        spec = {
+            "topic": "Partial salvage",
+            "problem": "Ensure partial output is unverified non-voting evidence.",
+            "cwd": str(self.cwd),
+            "max_rounds": 2,
+            "seats": [
+                {"id": "arch", "role": "Architect", "provider": "gemini"},
+                {"id": "skep", "role": "Skeptic", "provider": "codex"},
+            ],
+        }
+        out_dir = self.tmp / "out-partial"
+        _, res, _ = self._run_cli("partial_salvage", spec, out_dir=out_dir, check_rc=0)
+        self.assertEqual(res["outcome"], "converged")
+        self.assertEqual(len(res["synthesis"]["unverified_partial_answers"]), 1)
+        self.assertIn("PARTIAL_INSIGHT", res["synthesis"]["unverified_partial_answers"][0]["preview"])
+        # Ensure R2 brief to peer surfaced unverified partial warning
+        r2_arch = (out_dir / "briefs" / "r2-arch.md").read_text(encoding="utf-8")
+        self.assertIn("UNVERIFIED PARTIAL OUTPUT — DID NOT VOTE", r2_arch)
+
+    def test_17_selective_sleep_ratify_and_proposal_conflict_check(self) -> None:
+        spec = {
+            "topic": "Selective sleep",
+            "problem": "Sleep converged seat and wake/ratify on R3.",
+            "cwd": str(self.cwd),
+            "max_rounds": 4,
+            "seats": [
+                {"id": "arch", "role": "Architect", "provider": "gemini"},
+                {"id": "skep", "role": "Skeptic", "provider": "codex"},
+                {"id": "ops", "role": "Ops", "provider": "claude"},
+            ],
+        }
+        out_dir = self.tmp / "out-sleep"
+        _, res, calls = self._run_cli("selective_ratify", spec, out_dir=out_dir, check_rc=0)
+        self.assertEqual(res["outcome"], "converged")
+        # arch converged in R2 while others were OPEN -> arch slept in R3 -> woken in R4 to ratify same version
+        self.assertTrue(res["round_history"][2]["seats"]["arch"]["skipped_sleep"])
+        self.assertFalse(res["round_history"][3]["seats"]["arch"]["skipped_sleep"])
+        self.assertEqual(res["synthesis"]["proposal_alignment"], "unanimous_exact")
+
+        # Divergent proposals trigger warning in analyze_proposals
+        div = roundtable.analyze_proposals([
+            {"id": "a", "dropped": False, "proposal": "Use PostgreSQL primary queue"},
+            {"id": "b", "dropped": False, "proposal": "Drop database completely and switch to static JSON files"},
+        ])
+        self.assertEqual(div["alignment"], "divergent")
+        self.assertIsNotNone(div["divergence_warning"])
+
+    def test_18_stalled_early_stop_and_budget_cap(self) -> None:
+        spec_stall = {
+            "topic": "Stall check",
+            "problem": "Stop early if 2 peer rounds show zero movement.",
+            "cwd": str(self.cwd),
+            "max_rounds": 6,
+            "seats": [
+                {"id": "arch", "role": "Architect", "provider": "gemini"},
+                {"id": "skep", "role": "Skeptic", "provider": "codex"},
+            ],
+        }
+        _, res_st, _ = self._run_cli("stalled_debate", spec_stall, out_dir=self.tmp / "out-stall", check_rc=0)
+        self.assertEqual(res_st["outcome"], "stalled")
+        self.assertEqual(res_st["rounds_completed"], 3)
+
+        spec_bud = {
+            "topic": "Budget check",
+            "problem": "Halt before R2 when metered USD cap is reached.",
+            "cwd": str(self.cwd),
+            "max_rounds": 4,
+            "max_cost_usd": 1.5,
+            "seats": [
+                {"id": "arch", "role": "Architect", "provider": "claude"},
+                {"id": "skep", "role": "Skeptic", "provider": "codex"},
+            ],
+        }
+        _, res_bud, _ = self._run_cli("budget_cap", spec_bud, out_dir=self.tmp / "out-bud", check_rc=0)
+        self.assertEqual(res_bud["outcome"], "cap_reached")
+        self.assertEqual(res_bud["rounds_completed"], 1)
+        self.assertIn("budget", res_bud["outcome_reason"])
+        self.assertEqual(res_bud["synthesis"]["cost_summary"]["metered_seats"], ["arch"])
+        self.assertEqual(res_bud["synthesis"]["cost_summary"]["unpriced_seats"], ["skep"])
+
+    def test_19_session_status_and_continue_resume(self) -> None:
+        spec = {
+            "topic": "Resume lifecycle",
+            "problem": "Pause on user_notes then continue cleanly without re-running R1.",
+            "cwd": str(self.cwd),
+            "max_rounds": 3,
+            "seats": [
+                {"id": "arch", "role": "Architect", "provider": "gemini"},
+                {"id": "skep", "role": "Skeptic", "provider": "codex"},
+            ],
+        }
+        out_dir = self.tmp / "out-cont"
+        _, res1, _ = self._run_cli("user_notes", spec, out_dir=out_dir, check_rc=0)
+        self.assertEqual(res1["outcome"], "paused_user_notes")
+        self.assertEqual(res1["rounds_completed"], 1)
+
+        env = dict(os.environ)
+        env["RT_FAKE_MODE"] = "converge"
+        st_proc = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--session", str(out_dir), "--status"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(st_proc.returncode, 0)
+        self.assertEqual(json.loads(st_proc.stdout)["outcome"], "paused_user_notes")
+
+        cont_proc = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_PATH),
+                "--ask-script", str(self.fake_ask),
+                "--session", str(out_dir),
+                "--continue",
+                "--note", "Approved Redis approach",
+            ],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(cont_proc.returncode, 0, cont_proc.stderr)
+        res2 = json.loads(cont_proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(res2["outcome"], "converged")
+        self.assertEqual(res2["rounds_completed"], 2)
+        r2_brief = (out_dir / "briefs" / "r2-arch.md").read_text(encoding="utf-8")
+        self.assertIn("Approved Redis approach", r2_brief)
 
 
 if __name__ == "__main__":
