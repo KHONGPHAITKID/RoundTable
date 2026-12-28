@@ -16,7 +16,7 @@ Skip only sub-steps already answered explicitly by the user; ask missing sub-ste
 1. **1a. Provider seat counts (2–6 total):**
    Offer presets (e.g., `1 Gemini + 1 Codex + 1 Claude` *(recommended token/cost balance)*, `2 Gemini + 2 Codex + 2 Claude` *(deep audit; ~3x token/USD cost)*, `2 Codex + 1 Gemini`, `3x Codex`, `1 Gemini + 1 Codex`) or custom counts.
 2. **1b. Model (and optional effort) per seat (`#1..#N`):**
-   Never lock fixed models per provider. Offer each CLI's default (`null`) or per-seat overrides (run `agy models` if the user wants to browse Antigravity models). *(Combine 1a+1b only if a preset count was chosen upfront.)*
+   Never lock fixed models per provider. Offer each CLI's default (`null`) or per-seat overrides (run `agy models` if the user wants to browse Antigravity models; see `references/model-selection-guide.md` for advisory cost/capability tips only). *(Combine 1a+1b only if a preset count was chosen upfront.)*
 3. **1c. Roles & role-to-seat permutation (ASK LAST among seat choices):**
    Only after seats `#1..#N` (provider + model) are locked, ask which **N roles** to use and how to assign them across `#1..#N`. *(Info hint only: `codex` has read-only shell/git, `claude` has Read/Glob/Grep, `gemini` has exact-path `read_file`.)* Disclose shared blind spots if any provider holds >1 seat.
 4. **1d. Max rounds (`5` default, up to `15`):**
