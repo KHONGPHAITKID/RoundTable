@@ -27,6 +27,17 @@ Put **both** `roundtable/` and `council/` inside `~/.agents/skills/` (on Windows
 
 For Claude Code, also symlink or copy both folders into `~/.claude/skills/`.
 
+## Windows PowerShell
+
+From the Roundtable checkout, verify the installed Council dependency and run the offline test suite.
+
+```powershell
+python -B scripts/roundtable.py --doctor
+python -B -m unittest discover -s tests -q
+```
+
+If Council lives outside the standard skill locations, set `COUNCIL_ASK_SCRIPT` to its `scripts/ask.py` path. Stopping a process tree requires access to `taskkill.exe` and permission to terminate the session's child processes. Session folders inherit the access permissions of their parent directory.
+
 ## Verify setup
 
 ```bash

@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -226,6 +227,25 @@ class RoundtableUiTests(unittest.TestCase):
         self.assertTrue(res_stop["ok"])
         self.assertTrue((rt_dir / "cancel.flag").is_file())
         (rt_dir / "session.lock").unlink(missing_ok=True)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Trace UI stop")
+    def test_windows_stop_reports_tree_termination_result(self) -> None:
+        rt_dir = self.home / "roundtables" / self.rt_id
+        lock = rt_dir / "seats" / "auditor" / "a1" / "round.lock"
+        lock.write_text("123", encoding="utf-8")
+        with (
+            mock.patch.object(ui, "is_pid_running", return_value=True),
+            mock.patch.object(ui.os, "kill") as kill_parent,
+            mock.patch.object(ui, "terminate_windows_process_tree", side_effect=[True, False]) as kill_tree,
+        ):
+            stopped = ui.stop_council_session(self.home, f"rt:{self.rt_id}")
+            failed = ui.stop_council_session(self.home, f"rt:{self.rt_id}")
+        self.assertTrue(stopped["ok"])
+        self.assertEqual(stopped["stopped"], 1)
+        self.assertFalse(failed["ok"])
+        self.assertIn("Could not confirm process tree termination", failed["detail"])
+        self.assertEqual(kill_tree.call_args_list, [mock.call(123), mock.call(123)])
+        kill_parent.assert_not_called()
 
     def test_04_cumulative_gemini_and_codex_usage_delta(self) -> None:
         rt2 = "20261228-090000-ui-cum-cd99"

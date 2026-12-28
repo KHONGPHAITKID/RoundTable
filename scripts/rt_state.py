@@ -69,20 +69,78 @@ def _pgid_alive(pgid: int) -> bool:
         return True
 
 
-def kill_process_tree(proc: subprocess.Popen, grace_seconds: float = 2.0) -> bool:
-    """Terminate and kill proc + entire POSIX process group. Returns True only if confirmed dead."""
-    pgid: int | None = None
-    if os.name != "nt":
+def process_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        # os.kill(pid, 0) terminates a process on Windows.
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED
         try:
-            pgid = os.getpgid(proc.pid)
-        except OSError:
-            pgid = None
+            return kernel.WaitForSingleObject(handle, 0) == 0x00000102  # WAIT_TIMEOUT
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def terminate_windows_process_tree(pid: int) -> bool:
+    """Use Windows' process-tree termination and report whether it succeeded."""
+    taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+    try:
+        result = subprocess.run(
+            [str(taskkill), "/PID", str(pid), "/T", "/F"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=20,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def kill_process_tree(proc: subprocess.Popen, grace_seconds: float = 2.0) -> bool:
+    """Terminate the process tree. Return True only when cleanup is confirmed."""
+    if os.name == "nt":
+        # An exited parent cannot identify any remaining descendants.
+        if proc.poll() is not None:
+            return False
+        tree_stopped = terminate_windows_process_tree(proc.pid)
+        try:
+            if not tree_stopped:
+                proc.kill()
+            proc.wait(timeout=3.0)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return tree_stopped
+
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        pgid = None
 
     if proc.poll() is not None and (pgid is None or not _pgid_alive(pgid)):
         return True
 
     try:
-        if os.name != "nt" and pgid is not None:
+        if pgid is not None:
             os.killpg(pgid, signal.SIGTERM)
         else:
             proc.terminate()
@@ -103,7 +161,7 @@ def kill_process_tree(proc: subprocess.Popen, grace_seconds: float = 2.0) -> boo
         time.sleep(0.05)
 
     try:
-        if os.name != "nt" and pgid is not None:
+        if pgid is not None:
             os.killpg(pgid, signal.SIGKILL)
         else:
             proc.kill()
@@ -120,7 +178,7 @@ def kill_process_tree(proc: subprocess.Popen, grace_seconds: float = 2.0) -> boo
     except subprocess.TimeoutExpired:
         return False
 
-    if os.name != "nt" and pgid is not None:
+    if pgid is not None:
         end_wait = time.monotonic() + 1.0
         while time.monotonic() < end_wait:
             if not _pgid_alive(pgid):

@@ -12,7 +12,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "roundtable.py"
@@ -21,7 +23,7 @@ import roundtable  # noqa: E402
 
 
 FAKE_ASK_CODE = r'''#!/usr/bin/env python3
-import argparse, json, os, pathlib, sys
+import argparse, json, os, pathlib, sys, time
 
 ap = argparse.ArgumentParser()
 ap.add_argument("seat", nargs="?")
@@ -51,7 +53,8 @@ brief_text = pathlib.Path(a.brief).read_text(encoding="utf-8")
 role_dir_name = rd.parent.name if rd.name.startswith("a") and rd.name[1:].isdigit() else rd.name
 
 if log_path:
-    with open(log_path, "a", encoding="utf-8") as fh:
+    call_record = pathlib.Path(log_path) / f"{time.time_ns():020d}-{os.getpid()}.json"
+    with call_record.open("w", encoding="utf-8") as fh:
         fh.write(json.dumps({
             "seat": seat_name,
             "role_dir": role_dir_name,
@@ -299,7 +302,8 @@ class RoundtableTests(unittest.TestCase):
         extra_env: dict[str, str] | None = None,
         check_rc: int | None = None,
     ) -> tuple[subprocess.CompletedProcess, dict, list[dict]]:
-        call_log = self.tmp / f"calls-{mode}-{len(list(self.tmp.glob('calls-*')))}.jsonl"
+        call_log = self.tmp / f"calls-{mode}-{len(list(self.tmp.glob('calls-*')))}"
+        call_log.mkdir()
         env = dict(os.environ)
         env["RT_FAKE_MODE"] = mode
         env["RT_CALL_LOG"] = str(call_log)
@@ -323,7 +327,7 @@ class RoundtableTests(unittest.TestCase):
         if check_rc is not None:
             self.assertEqual(proc.returncode, check_rc, f"stdout={proc.stdout}\nstderr={proc.stderr}")
         payload = json.loads(proc.stdout.strip().splitlines()[-1])
-        calls = [json.loads(ln) for ln in call_log.read_text(encoding="utf-8").splitlines() if ln.strip()] if call_log.exists() else []
+        calls = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(call_log.glob("*.json"))]
         self.assertNotIn("sk-test-must-not-leak-xyz", proc.stdout)
         self.assertNotIn("sk-test-must-not-leak-xyz", proc.stderr)
         return proc, payload, calls
@@ -393,8 +397,8 @@ class RoundtableTests(unittest.TestCase):
         fresh = self.tmp / "fresh-0700"
         _, res_ok, _ = self._run_cli("converge", spec, out_dir=fresh, check_rc=0)
         self.assertTrue(res_ok["ok"])
-        mode = stat.S_IMODE(fresh.stat().st_mode)
-        self.assertEqual(mode, 0o700)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(fresh.stat().st_mode), 0o700)
 
     def test_04_attempt_dir_namespacing_prevents_foo_collision(self) -> None:
         spec = {
@@ -412,9 +416,9 @@ class RoundtableTests(unittest.TestCase):
         self.assertEqual(res["outcome"], "converged")
         run_dirs = [c["run_dir"] for c in calls]
         # foo R1 -> a1, foo R2 (fresh fallback) -> a2, foo-r2 R1 -> a1 (no collision!)
-        self.assertTrue(any(d.endswith("/foo/a1") for d in run_dirs))
-        self.assertTrue(any(d.endswith("/foo/a2") for d in run_dirs))
-        self.assertTrue(any(d.endswith("/foo-r2/a1") for d in run_dirs))
+        self.assertTrue(any(Path(d).parts[-2:] == ("foo", "a1") for d in run_dirs))
+        self.assertTrue(any(Path(d).parts[-2:] == ("foo", "a2") for d in run_dirs))
+        self.assertTrue(any(Path(d).parts[-2:] == ("foo-r2", "a1") for d in run_dirs))
 
     def test_05_session_scoped_room_and_user_notes_pause(self) -> None:
         spec = {
@@ -496,7 +500,7 @@ class RoundtableTests(unittest.TestCase):
         out_dir = self.tmp / "out-recovery"
         _, res, calls = self._run_cli("recovery_context", spec, out_dir=out_dir, check_rc=0)
         self.assertEqual(res["outcome"], "converged")
-        r2_arch = [c for c in calls if c["role_dir"] == "arch" and c["run_dir"].endswith("/a2")][0]
+        r2_arch = [c for c in calls if c["role_dir"] == "arch" and Path(c["run_dir"]).name == "a2"][0]
         self.assertTrue(r2_arch["brief_has_peer_frame"])
         self.assertTrue(r2_arch["brief_has_untrusted_rule"])
         self.assertTrue(r2_arch["brief_has_cwd"])
@@ -1192,21 +1196,7 @@ class RoundtableTests(unittest.TestCase):
         self.assertEqual(chk["checked_providers"], ["codex", "claude"])
 
     def test_23_outer_timeout_kills_process_tree_cleanly(self) -> None:
-        if os.name == "nt":
-            self.skipTest("POSIX process-group test")
         pid_file = self.tmp / "child.pid"
-        spec = roundtable.validate_spec({
-            "topic": "Process tree kill",
-            "problem": "Verify timeout kills grandchild cleanly.",
-            "cwd": str(self.cwd),
-            "timeout": 10,
-            "seats": [
-                {"id": "arch", "role": "Architect", "provider": "codex"},
-                {"id": "skep", "role": "Skeptic", "provider": "gemini"},
-            ],
-        }, None, None)
-
-        # Force immediate outer timeout via Popen + kill_process_tree directly
         env = dict(os.environ)
         env["RT_FAKE_MODE"] = "hang_tree"
         env["RT_CHILD_PID_FILE"] = str(pid_file)
@@ -1217,20 +1207,75 @@ class RoundtableTests(unittest.TestCase):
                 sys.executable, str(self.fake_ask), "codex",
                 "--brief", str(brief), "--run-dir", str(self.tmp / "hang-run"), "--cwd", str(self.cwd),
             ],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, start_new_session=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env=env, start_new_session=(os.name != "nt"),
         )
         with proc:
-            import time
-            for _ in range(40):
-                if pid_file.is_file():
-                    break
-                time.sleep(0.05)
-            self.assertTrue(pid_file.is_file())
-            child_pid = int(pid_file.read_text().strip())
-            self.assertTrue(roundtable.kill_process_tree(proc))
-            time.sleep(0.1)
-            with self.assertRaises(ProcessLookupError):
-                os.kill(child_pid, 0)
+            try:
+                deadline = time.monotonic() + 5
+                child_pid = None
+                while time.monotonic() < deadline:
+                    if pid_file.is_file() and (pid_text := pid_file.read_text().strip()):
+                        child_pid = int(pid_text)
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(child_pid)
+                self.assertTrue(roundtable.process_is_alive(child_pid))
+                self.assertTrue(roundtable.kill_process_tree(proc))
+                deadline = time.monotonic() + 3
+                while roundtable.process_is_alive(child_pid) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertFalse(roundtable.process_is_alive(child_pid))
+            finally:
+                if proc.poll() is None:
+                    roundtable.kill_process_tree(proc)
+
+    @unittest.skipUnless(os.name == "nt", "Windows taskkill fallback")
+    def test_windows_tree_failure_is_unconfirmed(self) -> None:
+        import rt_state
+
+        proc = mock.Mock(spec=subprocess.Popen)
+        proc.pid = 123
+        proc.poll.return_value = None
+        with mock.patch.object(rt_state, "terminate_windows_process_tree", return_value=False) as stop:
+            self.assertFalse(rt_state.kill_process_tree(proc))
+        stop.assert_called_once_with(proc.pid)
+        proc.kill.assert_called_once_with()
+        proc.wait.assert_called_once_with(timeout=3.0)
+        proc.poll.return_value = 0
+        with mock.patch.object(rt_state, "terminate_windows_process_tree") as stop:
+            self.assertFalse(rt_state.kill_process_tree(proc))
+        stop.assert_not_called()
+
+    def test_resume_with_one_active_seat_preserves_error(self) -> None:
+        session_dir = self.tmp / "one-active-seat"
+        spec = {
+            "topic": "Resume with a dropped seat",
+            "problem": "Preserve the insufficient-seats error on resume.",
+            "cwd": str(self.cwd),
+            "seats": [
+                {"id": "arch", "role": "Architect", "provider": "codex"},
+                {"id": "skep", "role": "Skeptic", "provider": "gemini"},
+            ],
+        }
+        command = [sys.executable, str(SCRIPT_PATH), "--ask-script", str(self.fake_ask)]
+        prepared = subprocess.run(
+            [*command, "--prepare", "--out-dir", str(session_dir), "--spec", "-"],
+            input=json.dumps(spec), capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        state_path = session_dir / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["active_ids"] = ["arch"]
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+
+        resumed = subprocess.run(
+            [*command, "--session", str(session_dir), "--continue"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(resumed.returncode, 2)
+        self.assertEqual(json.loads(resumed.stdout)["error"], "fewer than 2 active seats remain; cannot continue")
+        self.assertEqual(roundtable._read_session_lease_pid(session_dir), (None, False))
 
     def test_24_fail_closed_admission_manifest_drift_and_codex_usage(self) -> None:
         import rt_evidence
@@ -1439,10 +1484,13 @@ class RoundtableTests(unittest.TestCase):
         # Exclusive lease prevents concurrent double-dispatch
         fh = roundtable._acquire_session_lease(prep_dir)
         try:
+            self.assertEqual(roundtable._read_session_lease_pid(prep_dir), (os.getpid(), True))
             with self.assertRaises(roundtable.RoundtableError):
                 roundtable._acquire_session_lease(prep_dir)
         finally:
-            roundtable._release_session_lease(prep_dir, fh)
+            roundtable._release_session_lease(fh)
+        self.assertEqual(roundtable._read_session_lease_pid(prep_dir), (None, False))
+        roundtable._release_session_lease(roundtable._acquire_session_lease(prep_dir))
 
         # Sleeping seat renderer checks skipped_sleep BEFORE ok and derives fenced carried status (not hardcoded CONVERGED)
         rendered = "\n".join(roundtable._render_peer_entry(
@@ -1765,8 +1813,8 @@ class RoundtableTests(unittest.TestCase):
         self.assertIn("Verifier Audit (Invisible Observe-Only)", (out_dir / "report.md").read_text(encoding="utf-8"))
 
         # Complete invisibility: verify-agent used private room; NO council brief or seat --read saw verifier/
-        verifier_calls = [c for c in calls if "/verifier/" in (c.get("run_dir") or "")]
-        seat_calls = [c for c in calls if "/seats/" in (c.get("run_dir") or "")]
+        verifier_calls = [c for c in calls if "verifier" in Path(c.get("run_dir") or "").parts]
+        seat_calls = [c for c in calls if "seats" in Path(c.get("run_dir") or "").parts]
         self.assertEqual(len(verifier_calls), 2)
         self.assertTrue(all(str(c.get("room") or "").startswith("rtv-") for c in verifier_calls if c.get("room")))
         for sc in seat_calls:
@@ -1876,7 +1924,7 @@ class RoundtableTests(unittest.TestCase):
         self.assertIsNone(ver["global_incidents_path"])
 
         # R3 did NOT invoke ask.py again after R2 quota lockout
-        verifier_calls = [c for c in calls if "/verifier/" in (c.get("run_dir") or "")]
+        verifier_calls = [c for c in calls if "verifier" in Path(c.get("run_dir") or "").parts]
         self.assertEqual(len(verifier_calls), 2)
         rep = (out_dir / "report.md").read_text(encoding="utf-8")
         self.assertIn("Verdict:** `clean` (`0` findings, 2 audit error(s))", rep)

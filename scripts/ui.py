@@ -31,7 +31,14 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from rt_evidence import atomic_write_text  # noqa: E402
-from rt_state import apply_usage_delta, estimate_usage_usd, load_pricing_table, normalize_usage  # noqa: E402
+from rt_state import (  # noqa: E402
+    apply_usage_delta,
+    estimate_usage_usd,
+    load_pricing_table,
+    normalize_usage,
+    process_is_alive,
+    terminate_windows_process_tree,
+)
 
 MAX_TEXT_BYTES = 400_000
 TAIL_MARKER_BYTES = 16_384
@@ -170,15 +177,7 @@ def read_lock_pid(run_dir: Path) -> int | None:
 
 def is_pid_running(run_dir: Path) -> bool:
     pid = read_lock_pid(run_dir)
-    if pid is None:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+    return pid is not None and process_is_alive(pid)
 
 
 def _empty_usage() -> dict:
@@ -1087,9 +1086,7 @@ def load_roundtable(rt_dir: Path, include_content: bool) -> dict | None:
     if lock_file.is_file():
         try:
             lpid = int((json.loads(lock_file.read_text(encoding="utf-8")) or {}).get("pid") or 0)
-            if lpid > 0:
-                os.kill(lpid, 0)
-                lease_alive = True
+            lease_alive = process_is_alive(lpid)
         except (OSError, ValueError, TypeError):
             lease_alive = False
 
@@ -1542,7 +1539,11 @@ def stop_council_session(home: Path, session_id: str) -> dict:
         if pid is None:
             continue
         try:
-            if hasattr(os, "getpgid") and hasattr(os, "killpg"):
+            if os.name == "nt":
+                if not terminate_windows_process_tree(pid):
+                    trouble.append(f"Could not confirm process tree termination for PID {pid}")
+                    continue
+            elif hasattr(os, "getpgid") and hasattr(os, "killpg"):
                 if os.getpgid(pid) != pid:
                     trouble.append(f"Refused to stop PID {pid}: not a process group leader")
                     continue
@@ -1559,9 +1560,7 @@ def stop_council_session(home: Path, session_id: str) -> dict:
         if lock_file.is_file():
             try:
                 lpid = int((json.loads(lock_file.read_text(encoding="utf-8")) or {}).get("pid") or 0)
-                if lpid > 0:
-                    os.kill(lpid, 0)
-                    lease_alive = True
+                lease_alive = process_is_alive(lpid)
             except (OSError, ValueError, TypeError):
                 lease_alive = False
 

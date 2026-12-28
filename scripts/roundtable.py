@@ -28,10 +28,13 @@ import sys
 import tempfile
 import threading
 import time
+from typing import TextIO
 
 try:
     import fcntl
 except ImportError:  # Windows fallback
+    import msvcrt
+
     fcntl = None  # type: ignore[assignment]
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
@@ -67,6 +70,7 @@ from rt_state import (  # noqa: E402
     kill_process_tree,
     normalize_usage,
     parse_structured_sections,
+    process_is_alive,
     render_report,
     resolve_seat_execution_profile,
     round_fingerprint as _round_fingerprint,
@@ -98,39 +102,38 @@ def _reap_all_active_procs() -> None:
         kill_process_tree(p)
 
 
-def _acquire_session_lease(session_dir: Path) -> object:
+def _acquire_session_lease(session_dir: Path) -> TextIO:
     """Acquire non-blocking exclusive session.lock lease to prevent double-dispatch."""
     lock_path = session_dir / "session.lock"
     fh = lock_path.open("a+", encoding="utf-8")
-    if fcntl is not None:
-        try:
+    try:
+        if fcntl is not None:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            fh.seek(0)
-            info = fh.read().strip()
-            fh.close()
-            raise RoundtableError(f"session is currently active in another process ({info or 'locked'})") from exc
-    fh.seek(0)
-    fh.truncate(0)
-    fh.write(json.dumps({"pid": os.getpid(), "ts": time.time()}))
-    fh.flush()
+        else:
+            # Leave the JSON metadata readable while the lease is held.
+            fh.seek(4096)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError as exc:
+        fh.close()
+        raise RoundtableError("session is currently active in another process (locked)") from exc
+    try:
+        fh.seek(0)
+        fh.truncate(0)
+        fh.write(json.dumps({"pid": os.getpid(), "ts": time.time()}))
+        fh.flush()
+    except OSError:
+        fh.close()
+        raise
     return fh
 
 
-def _release_session_lease(session_dir: Path, fh: object | None) -> None:
-    try:
-        if fh is not None:
-            if fcntl is not None:
-                try:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
-                except OSError:
-                    pass
-            fh.close()  # type: ignore[attr-defined]
-    finally:
-        try:
-            (session_dir / "session.lock").unlink(missing_ok=True)
-        except OSError:
-            pass
+def _release_session_lease(fh: TextIO | None) -> None:
+    if fh is None:
+        return
+    # Keep the lock file in place so a new runner cannot lock a different file.
+    with fh:
+        fh.seek(0)
+        fh.truncate(0)
 
 
 def _read_session_lease_pid(session_dir: Path) -> tuple[int | None, bool]:
@@ -144,11 +147,7 @@ def _read_session_lease_pid(session_dir: Path) -> tuple[int | None, bool]:
         return None, False
     if pid <= 0:
         return None, False
-    try:
-        os.kill(pid, 0)
-        return pid, True
-    except OSError:
-        return pid, False
+    return pid, process_is_alive(pid)
 
 
 def _peek_room_inbox(effective_room: str) -> tuple[list[Path], list[str]]:
@@ -1899,7 +1898,7 @@ def run_roundtable(
     out_dir: Path | None,
     *,
     resume_session: tuple[Path, dict, list[str]] | None = None,
-    lease_fh: object | None = None,
+    lease_fh: TextIO | None = None,
     pending_inbox_paths: list[Path] | None = None,
 ) -> dict:
     global _SIGNAL_CANCELLED
@@ -2002,11 +2001,10 @@ def run_roundtable(
     manifest_info = load_evidence_manifest(context_dir)
     pack_warnings: list[str] = list(manifest_info.get("pack_warnings") or [])
     if len(active_ids) < 2:
-        if lease_fh is not None:
-            _release_session_lease(session_dir, lease_fh)
         raise RoundtableError("fewer than 2 active seats remain; cannot continue")
 
-    owned_lease_fh = lease_fh if lease_fh is not None else _acquire_session_lease(session_dir)
+    # The resume caller keeps ownership of a lease it passed in.
+    owned_lease_fh = _acquire_session_lease(session_dir) if lease_fh is None else None
     unacked_inbox: list[Path] = list(pending_inbox_paths or [])
     prev_handlers: dict = {}
     is_main_thread = threading.current_thread() is threading.main_thread()
@@ -2640,7 +2638,7 @@ def run_roundtable(
                 signal.signal(sig, prev)
             except (ValueError, OSError):
                 pass
-        _release_session_lease(session_dir, owned_lease_fh)
+        _release_session_lease(owned_lease_fh)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2808,9 +2806,8 @@ def main(argv: list[str] | None = None) -> int:
                         lease_fh=lease_fh,
                         pending_inbox_paths=inbox_paths,
                     )
-                except Exception:
-                    _release_session_lease(sess_dir, lease_fh)
-                    raise
+                finally:
+                    _release_session_lease(lease_fh)
             else:
                 raise RoundtableError("--session requires --status or --continue")
         elif args.spec:
