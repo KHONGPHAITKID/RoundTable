@@ -27,6 +27,7 @@ from rt_evidence import (
     is_protected_verifier_path,
     load_evidence_ledger,
 )
+from rt_state import apply_usage_delta
 
 PROVIDERS = ("gemini", "codex", "claude")
 PROVIDER_ALIASES = {
@@ -471,6 +472,7 @@ def summarize_verifier_history(
     errors_count = 0
     skipped_count = 0
     last_error: str | None = None
+    cum_tracker: dict[object, dict] = {}
     for rec in verifier_history:
         v = str(rec.get("verdict") or ("clean" if rec.get("ok", True) else "error"))
         if not rec.get("ok", True) and not rec.get("findings"):
@@ -490,14 +492,17 @@ def summarize_verifier_history(
             continue
         usage = rec.get("usage")
         if isinstance(usage, dict):
-            if usage.get("cost_usd") is not None:
+            prov = str(rec.get("provider") or verifier_cfg.get("provider") or "gemini").lower()
+            rd = rec.get("run_dir") or f"verifier-{prov}"
+            du = apply_usage_delta(prov, usage, cum_tracker, rd, ok=True)
+            if du.get("cost_usd") is not None:
                 try:
-                    metered_usd += float(usage["cost_usd"])
+                    metered_usd += float(du["cost_usd"])
                 except (TypeError, ValueError):
                     pass
-            if usage.get("budget_tokens") is not None:
+            if du.get("budget_tokens") is not None:
                 try:
-                    budget_tokens += int(usage["budget_tokens"])
+                    budget_tokens += int(du["budget_tokens"])
                 except (TypeError, ValueError):
                     pass
 

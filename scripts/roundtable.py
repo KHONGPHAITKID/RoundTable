@@ -1403,6 +1403,7 @@ def invoke_verifier_round(
         "error": clean_err,
         "seconds": payload.get("seconds"),
         "usage": norm_u,
+        "run_dir": verifier_state["run_dir"],
     }
     record_verifier_round_docs(session_dir, spec, round_num, audit_rec, vcfg.get("incident_log"))
     return audit_rec

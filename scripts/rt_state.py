@@ -138,10 +138,33 @@ def _strip_trailer_md(line: str) -> str:
     return s.strip()
 
 
+_NONE_ITEM_RE = re.compile(
+    r"^(?:none|n/a|-|no\s+(?:open\s+)?(?:blocking\s+)?objections?)\.?\s*$"
+    r"|^none\s*(?:\(\s*blocking\s*\)|blocking)\.?\s*$",
+    re.IGNORECASE,
+)
+_LEADING_NONE_NONBLOCK_RE = re.compile(
+    r"^none(?:\s+(?:\(\s*blocking\s*\)|blocking))?(?:\s*[.,:;—-]+\s+|\s+)(.+)$",
+    re.IGNORECASE,
+)
+
+
+def _is_empty_section_item(raw_item: str) -> bool:
+    s = raw_item.strip().strip("*` ")
+    return not s or bool(_NONE_ITEM_RE.match(s))
+
+
 def _make_objection_record(raw_item: str) -> dict:
-    low = raw_item.lower()
-    non_blocking = "[non-blocking]" in low or low.startswith("non-blocking:") or "(non-blocking)" in low
-    oid = "OBJ-" + hashlib.sha256(re.sub(r"\s+", " ", low.strip()).encode("utf-8")).hexdigest()[:8]
+    low = raw_item.lower().strip()
+    m_none = _LEADING_NONE_NONBLOCK_RE.match(low)
+    none_with_nonblocking = bool(m_none and "non-blocking" in m_none.group(1))
+    non_blocking = (
+        "[non-blocking]" in low
+        or low.startswith("non-blocking:")
+        or "(non-blocking)" in low
+        or none_with_nonblocking
+    )
+    oid = "OBJ-" + hashlib.sha256(re.sub(r"\s+", " ", low).encode("utf-8")).hexdigest()[:8]
     return {"id": oid, "text": raw_item.strip(), "blocking": not non_blocking}
 
 
@@ -180,7 +203,7 @@ def parse_structured_sections(text: str) -> dict:
 
         if matched_key:
             current = matched_key
-            if rest and rest.lower() not in ("none", "none.", "n/a", "-"):
+            if not _is_empty_section_item(rest):
                 sections[current].append(rest)
                 if matched_key == "objections":
                     sections["objection_records"].append(_make_objection_record(rest))
@@ -188,7 +211,7 @@ def parse_structured_sections(text: str) -> dict:
 
         if current and (stripped.startswith(("-", "*", "•")) or re.match(r"^\d+\.\s+", stripped)):
             item = re.sub(r"^(?:[-*•]|\d+\.)\s+", "", stripped).strip()
-            if item and item.lower() not in ("none", "none.", "n/a", "-"):
+            if not _is_empty_section_item(item):
                 sections[current].append(item)
                 if current == "objections":
                     sections["objection_records"].append(_make_objection_record(item))
@@ -387,11 +410,58 @@ def normalize_usage(provider: str, usage: dict | None, cost_opt: float | None = 
     return out
 
 
+def apply_usage_delta(
+    provider: str,
+    nu: dict,
+    cum_tracker: dict[object, dict],
+    key: object | None,
+    *,
+    ok: bool = True,
+) -> dict:
+    """Convert cumulative CLI usage (gemini/codex tokens, claude cost_usd) into per-round deltas."""
+    out = dict(nu)
+    if key is None or not nu.get("has_tokens"):
+        return out
+
+    prov = (provider or "gemini").lower()
+    if prov == "claude":
+        raw_cost = nu.get("cost_usd")
+        if raw_cost is not None:
+            prev_cost = float((cum_tracker.get(key) or {}).get("cost_usd") or 0.0)
+            delta_cost = (float(raw_cost) - prev_cost) if float(raw_cost) >= prev_cost else float(raw_cost)
+            out["cost_usd"] = round(delta_cost, 6)
+            cum_tracker[key] = {"cost_usd": float(raw_cost)}
+        return out
+
+    if prov in ("gemini", "codex"):
+        prev = cum_tracker.get(key)
+        fields = ("input", "uncached_input", "cache_read", "output")
+        if isinstance(prev, dict):
+            non_dec = all(nu[f] >= prev[f] for f in fields)
+            any_inc = any(nu[f] > prev[f] for f in fields)
+            if non_dec and (not ok or any_inc):
+                d_in = nu["input"] - prev["input"]
+                d_unc = nu["uncached_input"] - prev["uncached_input"]
+                d_cache = nu["cache_read"] - prev["cache_read"]
+                d_out = nu["output"] - prev["output"]
+                d_cc = max(0, nu["cache_creation"] - prev.get("cache_creation", 0))
+                out["input"] = d_in
+                out["uncached_input"] = d_unc
+                out["cache_read"] = d_cache
+                out["output"] = d_out
+                out["cache_creation"] = d_cc
+                out["budget_tokens"] = d_unc + d_out
+                out["total"] = (d_in + d_out) if prov == "codex" else (d_in + d_cache + d_out)
+                cum_tracker[key] = dict(nu)
+                return out
+        cum_tracker[key] = dict(nu)
+    return out
+
+
 def compute_cost_summary(spec: dict, history: list[dict]) -> dict:
-    """Track metered USD, normalized non-cache budget tokens, and missing usage cleanly."""
+    """Track metered USD and deduplicated non-cache budget tokens across cumulative CLI sessions."""
     metered_by_seat: dict[str, float] = {}
-    prev_claude_cum: dict[str, float] = {}
-    attempt_track: dict[str, str | None] = {}
+    cum_tracker: dict[object, dict] = {}
     tokens_by_provider: dict[str, dict[str, int]] = {}
     tokens_by_seat: dict[str, dict[str, int]] = {}
     budget_tokens_by_seat: dict[str, int] = {}
@@ -401,43 +471,37 @@ def compute_cost_summary(spec: dict, history: list[dict]) -> dict:
         for sid, r in h["seats"].items():
             if r.get("skipped_sleep"):
                 continue
-            prov = r.get("provider") or "gemini"
+            prov = (r.get("provider") or "gemini").lower()
             usage = r.get("usage")
             if not isinstance(usage, dict):
                 unknown_usage_seats.add(sid)
                 continue
 
             nu = normalize_usage(prov, usage)
+            rd = r.get("run_dir")
+            track_key = (sid, str(rd)) if rd else (sid if prov == "claude" else None)
+            du = apply_usage_delta(prov, nu, cum_tracker, track_key, ok=bool(r.get("ok", True)))
+
             p_acc = tokens_by_provider.setdefault(prov, {"input": 0, "uncached_input": 0, "output": 0, "cache_read": 0})
-            p_acc["input"] += nu["input"]
-            p_acc["uncached_input"] += nu["uncached_input"]
-            p_acc["output"] += nu["output"]
-            p_acc["cache_read"] += nu["cache_read"]
+            p_acc["input"] += du["input"]
+            p_acc["uncached_input"] += du["uncached_input"]
+            p_acc["output"] += du["output"]
+            p_acc["cache_read"] += du["cache_read"]
 
             s_acc = tokens_by_seat.setdefault(
                 sid,
                 {"input": 0, "uncached_input": 0, "output": 0, "cache_read": 0, "budget_tokens": 0},
             )
-            s_acc["input"] += nu["input"]
-            s_acc["uncached_input"] += nu["uncached_input"]
-            s_acc["output"] += nu["output"]
-            s_acc["cache_read"] += nu["cache_read"]
-            s_acc["budget_tokens"] += nu["budget_tokens"]
+            s_acc["input"] += du["input"]
+            s_acc["uncached_input"] += du["uncached_input"]
+            s_acc["output"] += du["output"]
+            s_acc["cache_read"] += du["cache_read"]
+            s_acc["budget_tokens"] += du["budget_tokens"]
             budget_tokens_by_seat[sid] = s_acc["budget_tokens"]
 
-            raw_cost = nu["cost_usd"]
-            if raw_cost is not None:
-                if prov == "claude":
-                    rd = r.get("run_dir")
-                    if attempt_track.get(sid) != rd:
-                        prev_claude_cum[sid] = 0.0
-                        attempt_track[sid] = rd
-                    prev = prev_claude_cum.get(sid, 0.0)
-                    delta = (float(raw_cost) - prev) if float(raw_cost) >= prev else float(raw_cost)
-                    prev_claude_cum[sid] = float(raw_cost)
-                    metered_by_seat[sid] = round(metered_by_seat.get(sid, 0.0) + delta, 6)
-                else:
-                    metered_by_seat[sid] = round(metered_by_seat.get(sid, 0.0) + float(raw_cost), 6)
+            delta_cost = du["cost_usd"]
+            if delta_cost is not None:
+                metered_by_seat[sid] = round(metered_by_seat.get(sid, 0.0) + float(delta_cost), 6)
 
     metered_seats = sorted(metered_by_seat.keys())
     unpriced_seats = [s["id"] for s in spec["seats"] if s["id"] not in metered_by_seat]

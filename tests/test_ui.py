@@ -227,6 +227,57 @@ class RoundtableUiTests(unittest.TestCase):
         self.assertTrue((rt_dir / "cancel.flag").is_file())
         (rt_dir / "session.lock").unlink(missing_ok=True)
 
+    def test_04_cumulative_gemini_and_codex_usage_delta(self) -> None:
+        rt2 = "20261228-090000-ui-cum-cd99"
+        rt_dir = self.home / "roundtables" / rt2
+        rt_dir.mkdir()
+        (rt_dir / "spec.json").write_text(json.dumps({
+            "topic": "Cumulative UI Dedup",
+            "problem": "Ensure cumulative Gemini and Codex rounds show deltas.",
+            "cwd": "/tmp/fake-repo",
+            "host": "gemini",
+            "max_rounds": 4,
+            "seats": [
+                {"id": "gem", "role": "Arch", "provider": "gemini"},
+                {"id": "cdx", "role": "Skeptic", "provider": "codex"},
+            ],
+        }), encoding="utf-8")
+        (rt_dir / "result.json").write_text(json.dumps({"outcome": "converged", "rounds_completed": 2, "seats": []}), encoding="utf-8")
+
+        g_dir = rt_dir / "seats" / "gem" / "a1"
+        g_dir.mkdir(parents=True)
+        (g_dir / "meta.json").write_text(json.dumps({
+            "seat": "gemini",
+            "rounds": [
+                {"round": 1, "ok": True, "seconds": 10.0, "usage": {"input_tokens": 1000, "cache_read_tokens": 2000, "output_tokens": 100}},
+                {"round": 2, "ok": True, "seconds": 8.0, "usage": {"input_tokens": 1300, "cache_read_tokens": 3500, "output_tokens": 160}},
+                {"round": 3, "ok": False, "seconds": 2.0, "usage": {"input_tokens": 1300, "cache_read_tokens": 3500, "output_tokens": 160}},
+            ],
+        }), encoding="utf-8")
+        c_dir = rt_dir / "seats" / "cdx" / "a1"
+        c_dir.mkdir(parents=True)
+        (c_dir / "meta.json").write_text(json.dumps({
+            "seat": "codex",
+            "rounds": [
+                {"round": 1, "ok": True, "seconds": 5.0, "usage": {"input_tokens": 500, "cached_input_tokens": 400, "output_tokens": 50}},
+                {"round": 2, "ok": True, "seconds": 4.0, "usage": {"input_tokens": 800, "cached_input_tokens": 650, "output_tokens": 90}},
+            ],
+        }), encoding="utf-8")
+
+        det = ui.get_council_session(self.home, f"rt:{rt2}")
+        gem_p = det["participants"][0]
+        cdx_p = det["participants"][1]
+        # Gemini final cumulative: in=1300, cache=3500, out=160 -> total=4960 (R2 delta: 300/1500/60; R3 fail: 0)
+        self.assertEqual(gem_p["tokens"]["input"], 1300)
+        self.assertEqual(gem_p["tokens"]["cache_read"], 3500)
+        self.assertEqual(gem_p["tokens"]["output"], 160)
+        self.assertEqual(gem_p["rounds"][1]["tokens"]["input"], 300)
+        self.assertEqual(gem_p["rounds"][2]["tokens"]["input"], 0)
+        # Codex final cumulative: in=800, cache=650, out=90 -> total=890 (R2 delta: 300/250/40)
+        self.assertEqual(cdx_p["tokens"]["input"], 800)
+        self.assertEqual(cdx_p["tokens"]["output"], 90)
+        self.assertEqual(cdx_p["rounds"][1]["tokens"]["input"], 300)
+
 
 if __name__ == "__main__":
     unittest.main()

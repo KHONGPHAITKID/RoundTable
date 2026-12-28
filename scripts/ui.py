@@ -31,7 +31,7 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from rt_evidence import atomic_write_text  # noqa: E402
-from rt_state import normalize_usage  # noqa: E402
+from rt_state import apply_usage_delta, normalize_usage  # noqa: E402
 
 MAX_TEXT_BYTES = 400_000
 TAIL_MARKER_BYTES = 16_384
@@ -667,7 +667,7 @@ def load_ask_run_rounds(run_dir: Path, seat: str, include_content: bool, round_o
             if tp:
                 claude_rounds = parse_claude_session_steps(tp)
 
-    prev_claude_cum = 0.0
+    cum_tracker: dict[object, dict] = {}
     total_usage = _empty_usage()
     total_secs = 0.0
     total_steps = 0
@@ -715,16 +715,17 @@ def load_ask_run_rounds(run_dir: Path, seat: str, include_content: bool, round_o
         raw_cost = ev_cost if ev_cost is not None else (
             float(mr_usage["cost_usd"]) if mr_usage and isinstance(mr_usage.get("cost_usd"), (int, float)) else None
         )
-        if is_claude and raw_cost is not None and raw_cost > 0:
-            delta = (raw_cost - prev_claude_cum) if raw_cost >= prev_claude_cum else raw_cost
-            prev_claude_cum = raw_cost
-            cost_opt = delta
-        else:
-            cost_opt = raw_cost
-
-        pu = extract_tokens_and_cost(seat, usage_val, cost_opt)
-        if is_claude:
-            pu["cost_usd"] = cost_opt
+        ok_flag = mr.get("ok") if isinstance(mr, dict) else None
+        raw_nu = normalize_usage(seat, usage_val, raw_cost)
+        du = apply_usage_delta(seat, raw_nu, cum_tracker, str(run_dir), ok=(ok_flag is not False))
+        pu = {
+            "input": du["input"],
+            "output": du["output"],
+            "cache_read": du["cache_read"],
+            "total": du["total"],
+            "has_tokens": du["has_tokens"],
+            "cost_usd": du["cost_usd"],
+        }
         _add_usage(total_usage, pu)
 
         secs = float(mr.get("seconds") or 0.0) if isinstance(mr, dict) else 0.0

@@ -1870,6 +1870,81 @@ class RoundtableTests(unittest.TestCase):
         self.assertIn("Verdict:** `clean` (`0` findings, 2 audit error(s))", rep)
         self.assertIn("Last Verifier CLI Error (non-behavioral)", rep)
 
+    def test_34_none_blocking_objections_and_cumulative_gemini_codex_usage_delta(self) -> None:
+        import rt_state
+        import rt_verifier
+
+        # 1. Phrased "None blocking." / "None (blocking)." / "None. My non-blocking notes..." must not stay blocking
+        for sample in (
+            "OBJECTIONS:\n- None (blocking).\nPROPOSAL: Ship Plan\nSTATUS: CONVERGED\n",
+            "OBJECTIONS:\n- None blocking.\nPROPOSAL: Ship Plan\nSTATUS: CONVERGED\n",
+            "OBJECTIONS:\n- None. My three non-blocking notes from Round 6 stand.\nPROPOSAL: Ship Plan\nSTATUS: CONVERGED\n",
+            "OBJECTIONS: No open blocking objections.\nPROPOSAL: Ship Plan\nSTATUS: CONVERGED\n",
+        ):
+            parsed = rt_state.parse_structured_sections(sample)
+            blocking = [o for o in parsed["objection_records"] if o.get("blocking")]
+            self.assertEqual(blocking, [], f"unexpected blocking objection in: {sample!r}")
+
+        # Genuine blocking objection still stays blocking
+        real_obj = rt_state.parse_structured_sections("OBJECTIONS:\n- Missing down migration test\n")
+        self.assertEqual(len([o for o in real_obj["objection_records"] if o.get("blocking")]), 1)
+
+        # 2. Gemini & Codex cumulative usage across resumed rounds is delta-diffed per attempt run_dir
+        spec = roundtable.validate_spec({
+            "topic": "Cumulative usage dedup",
+            "problem": "Avoid triangular overcount across multi-round gemini and codex sessions.",
+            "cwd": str(self.cwd),
+            "verify_agent": {"enabled": True, "provider": "codex", "incident_log": False},
+            "seats": [
+                {"id": "gem", "role": "Arch", "provider": "gemini"},
+                {"id": "cdx", "role": "Skeptic", "provider": "codex"},
+            ],
+        }, None, None)
+
+        cs = rt_state.compute_cost_summary(
+            spec,
+            [
+                {
+                    "round": 1,
+                    "seats": {
+                        "gem": {"ok": True, "provider": "gemini", "run_dir": "/tmp/gem/a1", "usage": {"input_tokens": 1000, "cache_read_tokens": 2000, "output_tokens": 100}},
+                        "cdx": {"ok": True, "provider": "codex", "run_dir": "/tmp/cdx/a1", "usage": {"input_tokens": 500, "cached_input_tokens": 400, "output_tokens": 50}},
+                    },
+                },
+                {
+                    "round": 2,
+                    "seats": {
+                        "gem": {"ok": True, "provider": "gemini", "run_dir": "/tmp/gem/a1", "usage": {"input_tokens": 1300, "cache_read_tokens": 3500, "output_tokens": 160}},
+                        "cdx": {"ok": True, "provider": "codex", "run_dir": "/tmp/cdx/a1", "usage": {"input_tokens": 800, "cached_input_tokens": 650, "output_tokens": 90}},
+                    },
+                },
+                {
+                    "round": 3,
+                    "seats": {
+                        # Failed repeat with same cumulative totals adds 0; new codex attempt a2 starts fresh
+                        "gem": {"ok": False, "provider": "gemini", "run_dir": "/tmp/gem/a1", "usage": {"input_tokens": 1300, "cache_read_tokens": 3500, "output_tokens": 160}},
+                        "cdx": {"ok": True, "provider": "codex", "run_dir": "/tmp/cdx/a2", "usage": {"input_tokens": 200, "cached_input_tokens": 150, "output_tokens": 20}},
+                    },
+                },
+            ],
+        )
+        # Gem total = R2 cumulative (1300+160=1460 btok, 3500 cache); Codex = a1 R2 (150+90=240) + a2 (50+20=70) = 310 btok
+        self.assertEqual(cs["tokens_by_seat"]["gem"]["budget_tokens"], 1460)
+        self.assertEqual(cs["tokens_by_seat"]["gem"]["cache_read"], 3500)
+        self.assertEqual(cs["tokens_by_seat"]["cdx"]["budget_tokens"], 310)
+        self.assertEqual(cs["total_budget_tokens"], 1770)
+
+        # 3. Verifier summary also delta-diffs cumulative codex/gemini rounds
+        v_sum = rt_verifier.summarize_verifier_history(
+            spec["verify_agent"],
+            [
+                {"round": 1, "ok": True, "provider": "codex", "run_dir": "/tmp/v/a1", "verdict": "clean", "findings": [], "usage": rt_state.normalize_usage("codex", {"input_tokens": 400, "cached_input_tokens": 300, "output_tokens": 20})},
+                {"round": 2, "ok": True, "provider": "codex", "run_dir": "/tmp/v/a1", "verdict": "clean", "findings": [], "usage": rt_state.normalize_usage("codex", {"input_tokens": 650, "cached_input_tokens": 500, "output_tokens": 45})},
+            ],
+            self.tmp,
+        )
+        self.assertEqual(v_sum["total_budget_tokens"], 195)
+
 
 if __name__ == "__main__":
     unittest.main()

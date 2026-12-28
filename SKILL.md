@@ -14,7 +14,7 @@ Run a read-only **role-based debate** across 2–6 seats (`gemini`, `codex`, `cl
 Skip only sub-steps already answered explicitly by the user; ask missing sub-steps via `ask_question` / `AskUserQuestion` / brief numbered prompts in **this exact order**:
 
 1. **1a. Provider seat counts (2–6 total):**
-   Offer presets (e.g., `1 Gemini + 1 Codex + 1 Claude`, `2 Gemini + 2 Codex + 2 Claude`, `2 Codex + 1 Gemini`, `3x Codex`, `1 Gemini + 1 Codex`) or custom counts.
+   Offer presets (e.g., `1 Gemini + 1 Codex + 1 Claude` *(recommended token/cost balance)*, `2 Gemini + 2 Codex + 2 Claude` *(deep audit; ~3x token/USD cost)*, `2 Codex + 1 Gemini`, `3x Codex`, `1 Gemini + 1 Codex`) or custom counts.
 2. **1b. Model (and optional effort) per seat (`#1..#N`):**
    Never lock fixed models per provider. Offer each CLI's default (`null`) or per-seat overrides (run `agy models` if the user wants to browse Antigravity models). *(Combine 1a+1b only if a preset count was chosen upfront.)*
 3. **1c. Roles & role-to-seat permutation (ASK LAST among seat choices):**
@@ -44,7 +44,7 @@ Run in background (`SCRIPTS/roundtable.py --spec - [--compact-output]` reading s
 
 ## Step 4 — Verify & synthesize
 
-Read `result.json` (`synthesis` block + `seats`) and `report.md` first (read `transcript.md` only when non-converged, degraded, divergent, or when deep quotes are needed):
+Read `report.md` (and `--compact-output` / `result.json` `synthesis`) ONLY on clean `converged` runs—do NOT load `transcript.md` unless `outcome != "converged"`, `degraded`, proposals diverge, or deep quotes are needed:
 1. Check `synthesis.proposal_divergence_warning`, `synthesis.open_objections`, and compare final `PROPOSAL:` lines side by side — downgrade conflicting proposals to unresolved instead of reporting false unanimity.
 2. Verify checkable claims (`file:line`, flags, APIs) against real files before stating them as fact.
 3. Report concisely: outcome/panel/usage (`metered_usd` separate from unpriced CLI `budget_tokens`; `report.md` & `events.jsonl` saved in `session_dir`), degraded/dropped warnings prominently at top, agreed solution (or conflict table), key concessions, remaining risks, link to `transcript.md`, any Verify Agent findings (`verifier/incidents.md` when enabled & flagged), and offer `python3 SCRIPTS/ui.py`.
