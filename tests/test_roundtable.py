@@ -199,6 +199,18 @@ elif mode == "verifier_flag":
         body = "Need evidence first.\nPROPOSAL: Shared V\nSTATUS: OPEN\n"
     else:
         body = "Verified.\nPROPOSAL: Shared V\nSTATUS: CONVERGED\n"
+elif mode == "gate_feedback_recovery":
+    if n == 1:
+        body = "R1 findings.\nOBJECTIONS:\n- Fix lock\nPROPOSAL: Hold PR until lock fixed.\nSTATUS: OPEN\n"
+    elif "Previous Round Convergence Gate Feedback" in brief_text:
+        body = "OBJECTIONS: None.\nEVIDENCE:\n- Agreed PR blocker: fix lock.\nPROPOSAL: Hold PR until lock fixed.\nSTATUS: CONVERGED\n"
+    else:
+        body = "OBJECTIONS:\n- Blocking: fix lock.\nPROPOSAL: Hold PR until lock fixed.\nSTATUS: CONVERGED\n"
+elif mode == "gate_reword_stall":
+    if n == 1:
+        body = "R1.\nPROPOSAL: Hold PR until X.\nSTATUS: OPEN\n"
+    else:
+        body = f"OBJECTIONS:\n- Blocking round {n} phrasing of X.\nPROPOSAL: Hold PR until X.\nSTATUS: CONVERGED\n"
 elif mode == "verifier_quota_r2":
     if n < 3:
         body = f"R{n} points.\nPROPOSAL: Shared Q\nSTATUS: OPEN\n"
@@ -2001,6 +2013,140 @@ class RoundtableTests(unittest.TestCase):
         self.assertAlmostEqual(cs["estimated_by_seat"]["gem"], 4.80, places=4)
         self.assertAlmostEqual(cs["estimated_by_seat"]["cdx"], 6.40, places=4)
         self.assertAlmostEqual(cs["estimated_usd"], 11.20, places=4)
+
+    def test_36_seat_briefs_never_expose_cap_round(self) -> None:
+        spec = {
+            "topic": "Hide cap round from seats",
+            "problem": "Debate without horizon bias.",
+            "cwd": str(self.cwd),
+            "max_rounds": 4,
+            "seats": [
+                {"id": "arch", "role": "Architect", "provider": "gemini"},
+                {"id": "skep", "role": "Skeptic", "provider": "codex"},
+                {"id": "ops", "role": "Ops", "provider": "claude"},
+            ],
+        }
+        out_dir = self.tmp / "out-no-cap"
+        _, res, _ = self._run_cli("selective_ratify", spec, out_dir=out_dir, check_rc=0)
+        self.assertEqual(res["rounds_completed"], 4)
+        brief_files = sorted((Path(res["session_dir"]) / "briefs").glob("*.md"))
+        self.assertTrue(brief_files)
+        for bf in brief_files:
+            txt = bf.read_text(encoding="utf-8")
+            self.assertNotIn("of 4", txt)
+            self.assertNotIn("Final ratification", txt)
+            if bf.name.startswith("r2-"):
+                self.assertIn("# Roundtable — Round 2: Hide cap round from seats", txt)
+            elif bf.name.startswith("r4-"):
+                self.assertIn("# Roundtable — Round 4: Hide cap round from seats", txt)
+                self.assertIn("**Ratification check:**", txt)
+
+        # Divergent cap round must NOT emit ratification nudge
+        div_brief = roundtable.build_followup_brief(
+            roundtable.validate_spec(spec, None, None),
+            spec["seats"][0],
+            4,
+            {"skep": {"ok": True, "status": "OPEN", "proposal": "Plan A"}},
+            {"arch", "skep", "ops"},
+            ratification_required=False,
+        )
+        self.assertIn("# Roundtable — Round 4: Hide cap round from seats", div_brief)
+        self.assertNotIn("Ratification check", div_brief)
+        self.assertNotIn("Final ratification", div_brief)
+        self.assertNotIn("of 4", div_brief)
+
+    def test_37_markdown_section_headers_without_colons_preserve_objections(self) -> None:
+        import rt_state
+
+        raw_bold = (
+            "**CONCESSIONS**\n\n"
+            "- Keep trigger_now 409 guards and Helm hasKey.\n\n"
+            "**OBJECTIONS**\n\n"
+            "- **Blocking · A live Stop can outlast the corrected grace.** Hold a per-service PostgreSQL session advisory lock through finalization.\n\n"
+            "**EVIDENCE**\n\n"
+            "- `[EV-c4d11dbf]` SQLite replay reproduced late overlap.\n\n"
+            "PROPOSAL: Hold PR #2 until teardown advisory lock is in place.\n"
+            "STATUS: OPEN\n"
+        )
+        raw_heading = (
+            "### CONCESSIONS\n"
+            "- Adopted the 409 inside grace.\n\n"
+            "### OBJECTIONS\n\n"
+            "- Stamp draining_since at write time.\n\n"
+            "Plain prose should not enter objections.\n"
+            "PROPOSAL: Plan W\n"
+            "STATUS: OPEN\n"
+        )
+        p_bold = rt_state.parse_structured_sections(raw_bold)
+        self.assertEqual(len(p_bold["objections"]), 1)
+        self.assertIn("outlast the corrected grace", p_bold["objections"][0])
+        self.assertEqual(len(p_bold["concessions"]), 1)
+        self.assertEqual(len(p_bold["evidence"]), 1)
+        self.assertEqual(p_bold["rationale_prose"], "")
+
+        delta = rt_state.format_peer_delta(
+            "Correctness & Bug Hunter",
+            "OPEN",
+            "Hold PR #2 until teardown advisory lock is in place.",
+            raw_bold,
+        )
+        self.assertIn("OBJECTIONS:\n- **Blocking", delta)
+        self.assertIn("advisory lock through finalization", delta)
+
+        p_heading = rt_state.parse_structured_sections(raw_heading)
+        self.assertEqual(p_heading["objections"], ["Stamp draining_since at write time."])
+        self.assertEqual(p_heading["concessions"], ["Adopted the 409 inside grace."])
+        self.assertIn("Plain prose should not enter objections.", p_heading["rationale_prose"])
+
+    def test_38_round_history_preserves_provider_and_run_dir_for_offline_cost_summary(self) -> None:
+        import rt_state
+
+        spec = {
+            "topic": "Offline round_history usage audit",
+            "problem": "Ensure result.json round_history reproduces live cost_summary.",
+            "cwd": str(self.cwd),
+            "max_rounds": 3,
+            "seats": [
+                {"id": "gem", "role": "Arch", "provider": "gemini"},
+                {"id": "cdx", "role": "Skeptic", "provider": "codex"},
+            ],
+        }
+        _, res, _ = self._run_cli("cumulative_usage", spec, out_dir=self.tmp / "out-offline-cs", check_rc=0)
+        validated = roundtable.validate_spec(spec, None, None)
+        offline_cs = rt_state.compute_cost_summary(validated, res["round_history"])
+        live_cs = res["synthesis"]["cost_summary"]
+        self.assertEqual(offline_cs["total_budget_tokens"], live_cs["total_budget_tokens"])
+        self.assertEqual(offline_cs["tokens_by_seat"], live_cs["tokens_by_seat"])
+        self.assertEqual(offline_cs["tokens_by_provider"], live_cs["tokens_by_provider"])
+        self.assertEqual(offline_cs["estimated_usd"], live_cs["estimated_usd"])
+        first_gem = res["round_history"][0]["seats"]["gem"]
+        self.assertEqual(first_gem["provider"], "gemini")
+        self.assertTrue(first_gem["run_dir"])
+
+    def test_39_convergence_gate_feedback_and_reworded_loop_stall(self) -> None:
+        base_spec = {
+            "topic": "PR review gate test",
+            "problem": "Ensure untagged PR blockers under OBJECTIONS trigger gate feedback and converge or stall cleanly.",
+            "cwd": str(self.cwd),
+            "max_rounds": 8,
+            "seats": [
+                {"id": "arch", "role": "Architect", "provider": "gemini"},
+                {"id": "skep", "role": "Skeptic", "provider": "codex"},
+            ],
+        }
+        # 1. Seats mistakenly put blocking PR defect in OBJECTIONS while marking CONVERGED in R2 ->
+        #    R3 brief carries Gate Feedback -> seats clear OBJECTIONS: None. and converge in R3
+        _, res_rec, _ = self._run_cli("gate_feedback_recovery", base_spec, out_dir=self.tmp / "out-gate-rec", check_rc=0)
+        self.assertEqual(res_rec["outcome"], "converged")
+        self.assertEqual(res_rec["rounds_completed"], 3)
+        r3_brief = (Path(res_rec["session_dir"]) / "briefs" / "r3-arch.md").read_text(encoding="utf-8")
+        self.assertIn("Previous Round Convergence Gate Feedback", r3_brief)
+        self.assertIn("untagged blocking objections remained", r3_brief)
+
+        # 2. If seats stubbornly keep rewording OBJECTIONS + CONVERGED + identical PROPOSAL, stall-stop triggers at R3
+        _, res_stall, _ = self._run_cli("gate_reword_stall", base_spec, out_dir=self.tmp / "out-gate-stall", check_rc=0)
+        self.assertEqual(res_stall["outcome"], "stalled")
+        self.assertEqual(res_stall["rounds_completed"], 3)
 
 
 if __name__ == "__main__":

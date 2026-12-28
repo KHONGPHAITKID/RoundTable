@@ -869,7 +869,7 @@ def build_round1_brief(
         _capability_hint(seat["provider"], spec["mode"], pack_path),
         cite_rule,
         "- Cite existing evidence pack entries by `[EV-...]` ID instead of re-pasting full snippets.",
-        "- Optionally include brief `OBJECTIONS:`, `CONCESSIONS:`, and `EVIDENCE:` bullets so Round 2+ deltas stay compact.",
+        "- Put brief `OBJECTIONS:`, `EVIDENCE:`, and `CONCESSIONS:` bullets in that order (literal heading with `:`, bullets directly underneath). `OBJECTIONS:` is ONLY for disagreements with a peer or proposed decision (findings supporting your own `PROPOSAL:` belong in `EVIDENCE:` / prose).",
         "- Be concise and substantive (target 200-450 words).",
         "",
         "## Required Final Two Lines",
@@ -961,9 +961,10 @@ def build_followup_brief(
     drift_warnings: list[str] | None = None,
     candidate_proposal: str | None = None,
     candidate_is_exact: bool = True,
+    gate_notice: str | None = None,
 ) -> str:
     parts = [
-        f"# Roundtable — Round {round_num} of {spec['max_rounds']}: {spec['topic']}",
+        f"# Roundtable — Round {round_num}: {spec['topic']}",
         "",
         f"You are **{seat['role']}** (seat id: `{seat['id']}`).",
         "",
@@ -975,6 +976,13 @@ def build_followup_brief(
         parts += ["", "## Evidence Drift Warnings", *[f"- {w}" for w in drift_warnings]]
     if host_guidance:
         parts += ["", "## Host / User Guidance for This Round", *[f"- {g}" for g in host_guidance]]
+    if gate_notice:
+        parts += [
+            "",
+            "## Previous Round Convergence Gate Feedback",
+            f"- Convergence was held back last round because: `{gate_notice}`.",
+            "- If you agree with the shared `PROPOSAL:`, match its wording verbatim, move agreed code/PR findings into `EVIDENCE:`, and write `OBJECTIONS: None.` (or tag purely advisory notes `[non-blocking]`). If a substantive disagreement with the `PROPOSAL:` remains, keep `STATUS: OPEN`.",
+        ]
     if promoted_paths:
         parts += ["", "## Newly Promoted Verified Evidence Paths", *[f"- `{p}`" for p in promoted_paths]]
     if missed_history:
@@ -1009,7 +1017,7 @@ def build_followup_brief(
     )
     if safe_cand and ratification_required and candidate_is_exact:
         ratify_note = (
-            f"\n- **Final ratification check:** candidate proposal is `{safe_cand}`; "
+            f"\n- **Ratification check:** candidate proposal is `{safe_cand}`; "
             "verify every clause and reproduce verbatim if agreeing."
         )
     elif safe_cand:
@@ -1019,15 +1027,15 @@ def build_followup_brief(
             f"`CONVERGED`; if any clause must change, stay `OPEN` and specify the exact edit): `{safe_cand}`"
         )
     elif ratification_required:
-        ratify_note = "\n- **Final ratification check:** verify every clause of the candidate solution before returning `CONVERGED`."
+        ratify_note = "\n- **Ratification check:** verify every clause of the candidate solution before returning `CONVERGED`."
     else:
         ratify_note = ""
     parts += [
         "## Instructions for This Round",
-        "- Address the strongest peer objections and update `CONCESSIONS:` / `OBJECTIONS:` / `EVIDENCE:` cleanly.",
-        "- Prefix any non-blocking remark in `OBJECTIONS:` with `[non-blocking]` so blocking vs advisory issues stay clear.",
+        "- Address the strongest peer objections and structure your response with literal headings `OBJECTIONS:` first, then `EVIDENCE:`, then `CONCESSIONS:` (bullets directly underneath).",
+        "- `OBJECTIONS:` is ONLY for unresolved disagreements against a peer or the shared `PROPOSAL:`. If you agree (`STATUS: CONVERGED`), move agreed code/PR findings into `EVIDENCE:` and write `OBJECTIONS: None.` (or prefix purely advisory notes with `[non-blocking]`) — any untagged bullet in `OBJECTIONS:` blocks convergence.",
         "- Cite existing ledger items by `[EV-...]` ID (or exact `file:line`) instead of re-pasting long snippets.",
-        "- Do NOT mark `CONVERGED` unless your `PROPOSAL:` matches the exact shared solution." + ratify_note,
+        "- Keep `PROPOSAL:` to one crisp shared decision + key conditions (adopt a peer's exact `PROPOSAL:` wording once substantive views align); do NOT mark `CONVERGED` unless your `PROPOSAL:` matches the exact shared solution." + ratify_note,
         "- Target 150-350 words. Read-only.",
         "",
         "## Required Final Two Lines",
@@ -1599,6 +1607,8 @@ def _build_result_payload(
                 "seats": {
                     sid: {
                         "ok": r.get("ok"),
+                        "provider": r.get("provider"),
+                        "run_dir": r.get("run_dir"),
                         "skipped_sleep": bool(r.get("skipped_sleep")),
                         "status": r.get("status"),
                         "proposal": r.get("proposal"),
@@ -1873,6 +1883,7 @@ def _init_session_state(spec: dict, effective_room: str, effective_cwd: str) -> 
         "last_ratified": {},
         "stall_count": 0,
         "prev_fingerprint": "",
+        "prev_gate_notice": None,
         "pending_guidance": [],
         "guidance_log": [],
         "guidance_cursor_by_seat": {},
@@ -1921,6 +1932,7 @@ def run_roundtable(
         last_ratified = dict(st_blob.get("last_ratified") or {})
         stall_count = int(st_blob.get("stall_count") or 0)
         prev_fingerprint = st_blob.get("prev_fingerprint") or ""
+        prev_gate_notice: str | None = st_blob.get("prev_gate_notice")
         guidance_log: list[str] = list(st_blob.get("guidance_log") or [])
         guidance_cursor: dict[str, int] = dict(st_blob.get("guidance_cursor_by_seat") or {})
         delivered_round: dict[str, int] = {k: int(v) for k, v in (st_blob.get("delivered_round_by_seat") or {}).items()}
@@ -1972,6 +1984,7 @@ def run_roundtable(
         last_ratified = init_blob["last_ratified"]
         stall_count = init_blob["stall_count"]
         prev_fingerprint = init_blob["prev_fingerprint"]
+        prev_gate_notice = init_blob["prev_gate_notice"]
         guidance_log = init_blob["guidance_log"]
         guidance_cursor = init_blob["guidance_cursor_by_seat"]
         delivered_round = init_blob["delivered_round_by_seat"]
@@ -2030,6 +2043,7 @@ def run_roundtable(
                 "last_ratified": last_ratified,
                 "stall_count": stall_count,
                 "prev_fingerprint": prev_fingerprint,
+                "prev_gate_notice": prev_gate_notice,
                 "pending_guidance": pending_guidance,
                 "guidance_log": guidance_log,
                 "guidance_cursor_by_seat": guidance_cursor,
@@ -2116,7 +2130,9 @@ def run_roundtable(
 
             round_tasks: list[tuple[dict, Path, Path, bool, str, bool]] = []
             round_results: dict[str, dict] = {}
-            ratification_needed = bool(sleeping_ids) or (round_num == spec["max_rounds"] and round_num >= 2)
+            ratification_needed = bool(sleeping_ids) or any(
+                bool((prev_round_results.get(sid) or {}).get("skipped_sleep")) for sid in active_ids
+            )
             phase = "r1" if round_num == 1 else ("ratify" if round_num == spec["max_rounds"] else "debate")
             cand_prop_hint, cand_prop_exact = select_candidate_proposal(
                 spec["seats"],
@@ -2182,6 +2198,7 @@ def run_roundtable(
                         drift_warnings=drift_warnings if round_num == start_round else None,
                         candidate_proposal=cand_prop_hint,
                         candidate_is_exact=cand_prop_exact,
+                        gate_notice=prev_gate_notice,
                     )
                     run_dir = st["run_dir"]
                     resume = True
@@ -2202,6 +2219,7 @@ def run_roundtable(
                         drift_warnings=drift_warnings if round_num == start_round else None,
                         candidate_proposal=cand_prop_hint,
                         candidate_is_exact=cand_prop_exact,
+                        gate_notice=prev_gate_notice,
                     )
                     run_dir = seats_root / sid / f"a{st['attempt']}"
                     resume = False
@@ -2445,6 +2463,7 @@ def run_roundtable(
                 stall_count=stall_count,
                 cancelled=was_cancelled,
             )
+            prev_gate_notice = outcome_reason if (outcome == "running" and outcome_reason) else None
 
             if outcome == "running":
                 post_cs = compute_cost_summary(spec, history)

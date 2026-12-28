@@ -182,11 +182,34 @@ def is_pid_running(run_dir: Path) -> bool:
 
 
 def _empty_usage() -> dict:
-    return {"input": 0, "output": 0, "cache_read": 0, "total": 0, "has_tokens": False, "cost_usd": None, "estimated_usd": None}
+    return {
+        "input": 0,
+        "uncached_input": 0,
+        "output": 0,
+        "cache_read": 0,
+        "total": 0,
+        "has_tokens": False,
+        "cost_usd": None,
+        "estimated_usd": None,
+    }
+
+
+def _tokens_view(u: dict | None) -> dict:
+    """Public token summary dict exposing both raw input and deduplicated uncached_input."""
+    if not isinstance(u, dict):
+        return {"input": 0, "uncached_input": 0, "output": 0, "cache_read": 0, "total": 0}
+    return {
+        "input": int(u.get("input") or 0),
+        "uncached_input": int(u.get("uncached_input") or 0),
+        "output": int(u.get("output") or 0),
+        "cache_read": int(u.get("cache_read") or 0),
+        "total": int(u.get("total") or 0),
+    }
 
 
 def _add_usage(acc: dict, item: dict) -> None:
     acc["input"] += item["input"]
+    acc["uncached_input"] += item.get("uncached_input", item["input"])
     acc["output"] += item["output"]
     acc["cache_read"] += item["cache_read"]
     acc["total"] += item["total"]
@@ -210,6 +233,7 @@ def extract_tokens_and_cost(seat: str, usage: dict | None, cost_opt: float | Non
     nu = normalize_usage(seat, usage, cost_opt)
     return {
         "input": nu["input"],
+        "uncached_input": nu["uncached_input"],
         "output": nu["output"],
         "cache_read": nu["cache_read"],
         "total": nu["total"],
@@ -726,6 +750,7 @@ def load_ask_run_rounds(run_dir: Path, seat: str, include_content: bool, round_o
             est_usd = float(du["cost_usd"])
         pu = {
             "input": du["input"],
+            "uncached_input": du["uncached_input"],
             "output": du["output"],
             "cache_read": du["cache_read"],
             "total": du["total"],
@@ -778,7 +803,7 @@ def load_ask_run_rounds(run_dir: Path, seat: str, include_content: bool, round_o
             "model": round_model,
             "model_source": model_source,
             "seconds": secs,
-            "tokens": {"input": pu["input"], "output": pu["output"], "cache_read": pu["cache_read"], "total": pu["total"]},
+            "tokens": _tokens_view(pu),
             "has_tokens": pu["has_tokens"],
             "cost_usd": pu["cost_usd"],
             "estimated_usd": pu.get("estimated_usd"),
@@ -972,7 +997,7 @@ def load_roundtable(rt_dir: Path, include_content: bool) -> dict | None:
                         "token_capped": bool(sl.get("token_capped")),
                         "model": sl.get("model"),
                         "seconds": 0.0,
-                        "tokens": {"input": 0, "output": 0, "cache_read": 0, "total": 0},
+                        "tokens": _tokens_view(None),
                         "has_tokens": False,
                         "cost_usd": None,
                         "proposal": sl.get("proposal"),
@@ -1026,7 +1051,7 @@ def load_roundtable(rt_dir: Path, include_content: bool) -> dict | None:
             "steps_total": p_steps,
             "error_steps": p_errors,
             "latest_step": all_rounds[-1].get("latest_step") if all_rounds else None,
-            "tokens": {"input": p_usage["input"], "output": p_usage["output"], "cache_read": p_usage["cache_read"], "total": p_usage["total"]},
+            "tokens": _tokens_view(p_usage),
             "has_tokens": p_usage["has_tokens"],
             "cost_usd": p_usage["cost_usd"],
             "estimated_usd": p_usage.get("estimated_usd"),
@@ -1098,7 +1123,7 @@ def load_roundtable(rt_dir: Path, include_content: bool) -> dict | None:
         "working": working_labels,
         "live": bool(working_labels) or lease_alive,
         "changed_ts": changed_ts,
-        "tokens": {"input": total_usage["input"], "output": total_usage["output"], "cache_read": total_usage["cache_read"], "total": total_usage["total"]},
+        "tokens": _tokens_view(total_usage),
         "has_cost": total_usage["cost_usd"] is not None,
         "cost_usd": total_usage["cost_usd"] or 0.0,
         "has_estimated_cost": total_usage.get("estimated_usd") is not None,
@@ -1243,7 +1268,7 @@ def load_council_room(council_home: Path, room_dir: Path, include_content: bool)
                 "steps_total": data["steps_total"],
                 "error_steps": data["error_steps"],
                 "latest_step": data["rounds"][-1].get("latest_step") if data["rounds"] else None,
-                "tokens": {"input": u["input"], "output": u["output"], "cache_read": u["cache_read"], "total": u["total"]},
+                "tokens": _tokens_view(u),
                 "has_tokens": u["has_tokens"],
                 "cost_usd": u["cost_usd"],
                 "proposal": data["last_proposal"],
@@ -1291,7 +1316,7 @@ def load_council_room(council_home: Path, room_dir: Path, include_content: bool)
                 "model": model,
                 "model_source": "observed" if model else "unknown",
                 "seconds": 0.0,
-                "tokens": {"input": pu["input"], "output": pu["output"], "cache_read": pu["cache_read"], "total": pu["total"]},
+                "tokens": _tokens_view(pu),
                 "has_tokens": pu["has_tokens"],
                 "cost_usd": pu["cost_usd"],
                 "proposal": None,
@@ -1326,7 +1351,7 @@ def load_council_room(council_home: Path, room_dir: Path, include_content: bool)
                 "steps_total": 0,
                 "error_steps": 0,
                 "latest_step": None,
-                "tokens": {"input": pu["input"], "output": pu["output"], "cache_read": pu["cache_read"], "total": pu["total"]},
+                "tokens": _tokens_view(pu),
                 "has_tokens": pu["has_tokens"],
                 "cost_usd": pu["cost_usd"],
                 "proposal": None,
@@ -1369,7 +1394,7 @@ def load_council_room(council_home: Path, room_dir: Path, include_content: bool)
         "working": working_labels,
         "live": bool(working_labels),
         "changed_ts": changed_ts,
-        "tokens": {"input": total_usage["input"], "output": total_usage["output"], "cache_read": total_usage["cache_read"], "total": total_usage["total"]},
+        "tokens": _tokens_view(total_usage),
         "has_cost": total_usage["cost_usd"] is not None,
         "cost_usd": total_usage["cost_usd"] or 0.0,
         "has_estimated_cost": total_usage.get("estimated_usd") is not None,

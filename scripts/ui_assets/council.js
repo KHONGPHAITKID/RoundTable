@@ -941,7 +941,7 @@
           ${cells}
           <td class="num mono" style="white-space:nowrap;">${totalSecFmt(p.seconds)}</td>
           <td class="num mono" style="white-space:nowrap;">${fmtTokensMaybe(p.tokens, p.has_tokens)}</td>
-          <td class="num mono" style="white-space:nowrap;">${fmtCost(p.cost_usd)}</td>
+          <td class="num mono" style="white-space:nowrap;">${fmtCostOrEst(p.cost_usd, p.estimated_usd)}</td>
         </tr>
       `;
     }).join("") || '<tr><td colspan="5" class="empty-state">No agents found.</td></tr>';

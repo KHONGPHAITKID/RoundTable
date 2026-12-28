@@ -168,41 +168,54 @@ def _make_objection_record(raw_item: str) -> dict:
     return {"id": oid, "text": raw_item.strip(), "blocking": not non_blocking}
 
 
+_COLON_SECTION_RE = re.compile(
+    r"^(?:\*\*|__)?(OBJECTIONS?|CONCESSIONS?|EVIDENCE)(?:\*\*|__)?\s*:\s*(.*)$",
+    re.IGNORECASE,
+)
+_BARE_SECTION_RE = re.compile(
+    r"^(?:\*\*|__)?(OBJECTIONS?|CONCESSIONS?|EVIDENCE)(?:\*\*|__)?\s*$",
+    re.IGNORECASE,
+)
+_SECTION_LABEL_MAP = {
+    "OBJECTION": "objections",
+    "OBJECTIONS": "objections",
+    "CONCESSION": "concessions",
+    "CONCESSIONS": "concessions",
+    "EVIDENCE": "evidence",
+}
+
+
 def parse_structured_sections(text: str) -> dict:
     """Extract OBJECTIONS (multi-line safe), CONCESSIONS, EVIDENCE, and rationale prose."""
     sections: dict = {"objections": [], "concessions": [], "evidence": [], "objection_records": []}
     current: str | None = None
+    pending_blank = False
     prose_lines: list[str] = []
 
     for raw_ln in (text or "").splitlines():
         stripped = raw_ln.strip()
         if not stripped:
-            current = None
-            if prose_lines and prose_lines[-1] != "":
+            pending_blank = True
+            if current is None and prose_lines and prose_lines[-1] != "":
                 prose_lines.append("")
             continue
-        norm = stripped.lstrip("#-*• ").rstrip("*` ").strip()
-        upper = norm.upper()
-        if re.match(r"^(PROPOSAL|STATUS|VERDICT):", upper):
+        hdr_cand = re.sub(r"^(?:[-*•]+\s+|#{1,6}\s+)", "", stripped).strip()
+        hdr_cand = re.sub(r"^(?:\*\*|__)(.+?)(?:\*\*|__)$", r"\1", hdr_cand).strip()
+        if re.match(r"^(PROPOSAL|STATUS|VERDICT):", hdr_cand, re.IGNORECASE):
             current = None
+            pending_blank = False
             continue
 
         matched_key = None
         rest = ""
-        for key, label in (
-            ("objections", "OBJECTIONS:"),
-            ("objections", "OBJECTION:"),
-            ("concessions", "CONCESSIONS:"),
-            ("concessions", "CONCESSION:"),
-            ("evidence", "EVIDENCE:"),
-        ):
-            if upper.startswith(label):
-                matched_key = key
-                rest = norm[len(label):].strip()
-                break
+        m_sec = _COLON_SECTION_RE.match(hdr_cand) or _BARE_SECTION_RE.match(hdr_cand)
+        if m_sec:
+            matched_key = _SECTION_LABEL_MAP.get(m_sec.group(1).upper())
+            rest = m_sec.group(2).strip() if m_sec.lastindex and m_sec.lastindex >= 2 else ""
 
         if matched_key:
             current = matched_key
+            pending_blank = False
             if not _is_empty_section_item(rest):
                 sections[current].append(rest)
                 if matched_key == "objections":
@@ -210,6 +223,7 @@ def parse_structured_sections(text: str) -> dict:
             continue
 
         if current and (stripped.startswith(("-", "*", "•")) or re.match(r"^\d+\.\s+", stripped)):
+            pending_blank = False
             item = re.sub(r"^(?:[-*•]|\d+\.)\s+", "", stripped).strip()
             if not _is_empty_section_item(item):
                 sections[current].append(item)
@@ -217,19 +231,27 @@ def parse_structured_sections(text: str) -> dict:
                     sections["objection_records"].append(_make_objection_record(item))
             continue
 
-        if current and re.match(r"^#{1,4}\s+", stripped):
+        if current and re.match(r"^#{1,6}\s+", stripped):
             current = None
+            pending_blank = False
             prose_lines.append(stripped)
             continue
 
+        if current and not pending_blank and not sections[current] and _is_empty_section_item(stripped):
+            current = None
+            continue
+
         # Wrapped continuation line belonging to the current structured list item
-        if current and sections[current]:
+        if current and not pending_blank and sections[current]:
             sections[current][-1] = f"{sections[current][-1]} {stripped}"
             if current == "objections" and sections["objection_records"]:
                 sections["objection_records"][-1] = _make_objection_record(sections[current][-1])
             continue
 
+        if current and pending_blank and prose_lines and prose_lines[-1] != "":
+            prose_lines.append("")
         current = None
+        pending_blank = False
         prose_lines.append(stripped)
 
     while prose_lines and not prose_lines[-1]:
@@ -281,7 +303,7 @@ def format_peer_delta(
         kept_objs: list[str] = []
         used_o = len("OBJECTIONS:\n")
         for idx_o, o in enumerate(sections["objections"]):
-            line = f"- {_clause_trim(o, 280)}"
+            line = f"- {_clause_trim(o, min(380, max(280, obj_cap - 16)))}"
             if kept_objs and used_o + len(line) + 1 > obj_cap - 36:
                 rem_o = len(sections["objections"]) - idx_o
                 kept_objs.append(f"- [+{rem_o} more objection(s) in full transcript]")
@@ -897,6 +919,17 @@ def select_sleeping_seats(
 
 def round_fingerprint(seats: list[dict], round_results: dict[str, dict], active_ids: set[str]) -> str:
     """Clause/objection-aware stall fingerprint across active seats."""
+    statuses = [(round_results.get(s["id"]) or {}).get("status") for s in seats if s["id"] in active_ids]
+    norm_props = {
+        re.sub(r"\s+", " ", str((round_results.get(s["id"]) or {}).get("proposal") or "").strip().lower())
+        for s in seats if s["id"] in active_ids
+    }
+    all_converged_same_prop = (
+        bool(statuses)
+        and all(st == "CONVERGED" for st in statuses)
+        and len(norm_props) == 1
+        and bool(next(iter(norm_props)))
+    )
     items = []
     for s in seats:
         sid = s["id"]
@@ -908,7 +941,9 @@ def round_fingerprint(seats: list[dict], round_results: dict[str, dict], active_
             o["id"] for o in (parse_structured_sections(r.get("answer_text") or "").get("objection_records") or [])
             if o.get("blocking")
         ]
-        items.append(f"{sid}:{r.get('status')}:{norm_p}:{'+'.join(sorted(objs))}")
+        # Ignore minor rewording when all seats repeatedly emit CONVERGED + identical PROPOSAL + untagged blockers
+        obj_sig = f"n={len(objs)}" if all_converged_same_prop else "+".join(sorted(objs))
+        items.append(f"{sid}:{r.get('status')}:{norm_p}:{obj_sig}")
     return "|".join(items)
 
 

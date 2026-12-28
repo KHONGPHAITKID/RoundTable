@@ -26,7 +26,7 @@ Skip only sub-steps already answered explicitly by the user; ask missing sub-ste
 
 ## Step 2 — Preflight & prepare spec
 
-Choose `"mode"`: `"repo"` (default code/git), `"docs"` (specs/RFCs), or `"general"` (open-ended; `cwd` optional). Run a quick read-only preflight: list exact paths in `context_files` (for tool-restricted seats), add diffs/snippets in `extra_context`, and pass `--spec -` via stdin.
+Choose `"mode"`: `"repo"` (default code/git), `"docs"` (specs/RFCs), or `"general"` (open-ended; `cwd` optional). Run a quick read-only preflight: list exact paths in `context_files` (for tool-restricted seats), add diffs/snippets in `extra_context`, keep `spec["topic"]` free of round caps (never write `max_rounds=10` in `topic`, which biases seats near the end), and pass `--spec -` via stdin.
 
 - Optional pre-checks (0 quota): `python3 SCRIPTS/roundtable.py --doctor [--providers codex,claude] --spec -`
 - Optional live ping: `python3 SCRIPTS/roundtable.py --check [--providers codex,claude]`
