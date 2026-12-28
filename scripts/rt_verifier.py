@@ -27,7 +27,7 @@ from rt_evidence import (
     is_protected_verifier_path,
     load_evidence_ledger,
 )
-from rt_state import apply_usage_delta
+from rt_state import apply_usage_delta, estimate_usage_usd, load_pricing_table
 
 PROVIDERS = ("gemini", "codex", "claude")
 PROVIDER_ALIASES = {
@@ -468,11 +468,13 @@ def summarize_verifier_history(
     counts = {v: 0 for v in VERIFIER_VERDICTS}
     all_findings: list[dict] = []
     metered_usd = 0.0
+    estimated_usd = 0.0
     budget_tokens = 0
     errors_count = 0
     skipped_count = 0
     last_error: str | None = None
     cum_tracker: dict[object, dict] = {}
+    pricing = load_pricing_table()
     for rec in verifier_history:
         v = str(rec.get("verdict") or ("clean" if rec.get("ok", True) else "error"))
         if not rec.get("ok", True) and not rec.get("findings"):
@@ -500,6 +502,9 @@ def summarize_verifier_history(
                     metered_usd += float(du["cost_usd"])
                 except (TypeError, ValueError):
                     pass
+            est = estimate_usage_usd(prov, rec.get("model") or verifier_cfg.get("model"), du, pricing)
+            if est is not None:
+                estimated_usd += est
             if du.get("budget_tokens") is not None:
                 try:
                     budget_tokens += int(du["budget_tokens"])
@@ -533,5 +538,6 @@ def summarize_verifier_history(
         "incidents_path": str(inc_path) if inc_path.is_file() else None,
         "global_incidents_path": verifier_cfg.get("incident_log") if inc_path.is_file() else None,
         "total_cost_usd": round(metered_usd, 6),
+        "estimated_usd": round(estimated_usd, 6),
         "total_budget_tokens": budget_tokens,
     }

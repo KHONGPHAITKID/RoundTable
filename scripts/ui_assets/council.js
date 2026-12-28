@@ -111,6 +111,19 @@
     return fmtUsd(Number(val));
   }
 
+  function fmtCostOrEst(costUsd, estUsd) {
+    if (costUsd !== null && costUsd !== undefined && Number.isFinite(Number(costUsd))) {
+      const estPart = (estUsd !== null && estUsd !== undefined && Number.isFinite(Number(estUsd)) && Math.abs(Number(estUsd) - Number(costUsd)) > 0.01)
+        ? ` (~${fmtUsd(Number(estUsd))} est.)`
+        : "";
+      return `${fmtUsd(Number(costUsd))}${estPart}`;
+    }
+    if (estUsd !== null && estUsd !== undefined && Number.isFinite(Number(estUsd))) {
+      return `~${fmtUsd(Number(estUsd))} est.`;
+    }
+    return "—";
+  }
+
   function fmtTokensMaybe(tokObj, hasTokens) {
     if (hasTokens === false && (!tokObj || !tokObj.total)) return "—";
     return fmtTok(tokObj?.total || 0);
@@ -457,7 +470,9 @@
       const statusHtml = s.live
         ? '<span class="tag is-doing"><span class="live-dot"></span>Live</span>'
         : `<span class="tag ${statusTagClass(s.outcome)}">${escapeHtml(friendlyStatus(s.outcome))}</span>`;
-      const costStr = s.has_cost ? ` · ${fmtUsd(s.cost_usd)}` : "";
+      const costStr = s.has_cost
+        ? ` · ${fmtUsd(s.cost_usd)}`
+        : (s.has_estimated_cost ? ` · ~${fmtUsd(s.estimated_usd)}` : "");
       const subHtml = s.subtitle
         ? `<div class="council-sess-sub">${escapeHtml(s.subtitle)}</div>`
         : "";
@@ -579,7 +594,7 @@
             <div class="rt-agent-take" style="margin-top:10px;">${escapeHtml(takeaway)}</div>
           </div>
           <div class="rt-agent-foot">
-            <span>${rounds.length} round(s) · ${timeTxt}${p.cost_usd ? ` · ${fmtCost(p.cost_usd)}` : ""}</span>
+            <span>${rounds.length} round(s) · ${timeTxt}${p.cost_usd ? ` · ${fmtCost(p.cost_usd)}` : (p.estimated_usd ? ` · ~${fmtUsd(p.estimated_usd)} est.` : "")}</span>
             <span style="display:flex;gap:6px;">
               ${canRead ? `<button class="btn-secondary btn-sm" data-read-agent="${escapeHtml(p.id)}">Read Answer</button>` : ""}
               <button class="btn-secondary btn-sm" data-inspect-agent="${escapeHtml(p.id)}">Rounds →</button>
@@ -711,7 +726,7 @@
             <td class="mono" style="font-size:11px;color:var(--muted);">${escapeHtml(shift)}</td>
             <td class="num mono">${r.seconds ? fmtDuration(r.seconds) : "—"}</td>
             <td class="num mono">${fmtTokensMaybe(r.tokens, r.has_tokens)}</td>
-            <td class="num mono">${fmtCost(r.cost_usd)}</td>
+            <td class="num mono">${fmtCostOrEst(r.cost_usd, r.estimated_usd)}</td>
             <td class="num mono">${r.steps_total ?? r.steps_count ?? 0}${r.error_steps ? ` <span style="color:var(--signal);">(${r.error_steps} err)</span>` : ""}</td>
             <td style="max-width:340px;">${escapeHtml(r.proposal || r.verdict || r.error || "—")}</td>
           </tr>
@@ -1071,8 +1086,12 @@
       : `<span class="tag ${statusTagClass(d.outcome)}">${escapeHtml(friendlyStatus(d.outcome))}</span>`;
 
     const totalAgentSec = participants.reduce((acc, p) => acc + Number(p.seconds || 0), 0);
-    const costLabel = d.has_cost ? fmtUsd(d.cost_usd) : "—";
-    const costSub = d.has_cost ? `${d.cost_reported_seats || 0}/${participants.length} metered API seats` : "CLI subscription";
+    const costLabel = d.has_cost
+      ? fmtUsd(d.cost_usd)
+      : (d.has_estimated_cost ? `~${fmtUsd(d.estimated_usd)}` : "—");
+    const costSub = d.has_cost
+      ? `${d.cost_reported_seats || 0}/${participants.length} metered` + (d.has_estimated_cost ? ` · ~${fmtUsd(d.estimated_usd)} all-model est.` : "")
+      : (d.has_estimated_cost ? "Model-rate est. (~/.council/pricing.json)" : "CLI subscription");
     const updatedTxt = state.lastUpdatedAt ? `Updated ${fmtAgo(state.lastUpdatedAt / 1000)}` : "";
 
     const staleBanner = state.fetchError

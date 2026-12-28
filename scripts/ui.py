@@ -31,7 +31,7 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from rt_evidence import atomic_write_text  # noqa: E402
-from rt_state import apply_usage_delta, normalize_usage  # noqa: E402
+from rt_state import apply_usage_delta, estimate_usage_usd, load_pricing_table, normalize_usage  # noqa: E402
 
 MAX_TEXT_BYTES = 400_000
 TAIL_MARKER_BYTES = 16_384
@@ -182,7 +182,7 @@ def is_pid_running(run_dir: Path) -> bool:
 
 
 def _empty_usage() -> dict:
-    return {"input": 0, "output": 0, "cache_read": 0, "total": 0, "has_tokens": False, "cost_usd": None}
+    return {"input": 0, "output": 0, "cache_read": 0, "total": 0, "has_tokens": False, "cost_usd": None, "estimated_usd": None}
 
 
 def _add_usage(acc: dict, item: dict) -> None:
@@ -191,8 +191,10 @@ def _add_usage(acc: dict, item: dict) -> None:
     acc["cache_read"] += item["cache_read"]
     acc["total"] += item["total"]
     acc["has_tokens"] = acc["has_tokens"] or item["has_tokens"]
-    if item["cost_usd"] is not None:
-        acc["cost_usd"] = (acc["cost_usd"] or 0.0) + item["cost_usd"]
+    if item.get("cost_usd") is not None:
+        acc["cost_usd"] = round((acc["cost_usd"] or 0.0) + float(item["cost_usd"]), 6)
+    if item.get("estimated_usd") is not None:
+        acc["estimated_usd"] = round((acc["estimated_usd"] or 0.0) + float(item["estimated_usd"]), 6)
 
 
 def _extract_u64(obj: dict, keys: tuple[str, ...]) -> int:
@@ -668,6 +670,7 @@ def load_ask_run_rounds(run_dir: Path, seat: str, include_content: bool, round_o
                 claude_rounds = parse_claude_session_steps(tp)
 
     cum_tracker: dict[object, dict] = {}
+    pricing_tbl = load_pricing_table()
     total_usage = _empty_usage()
     total_secs = 0.0
     total_steps = 0
@@ -718,6 +721,9 @@ def load_ask_run_rounds(run_dir: Path, seat: str, include_content: bool, round_o
         ok_flag = mr.get("ok") if isinstance(mr, dict) else None
         raw_nu = normalize_usage(seat, usage_val, raw_cost)
         du = apply_usage_delta(seat, raw_nu, cum_tracker, str(run_dir), ok=(ok_flag is not False))
+        est_usd = estimate_usage_usd(seat, round_model, du, pricing_tbl)
+        if est_usd is None and du["cost_usd"] is not None:
+            est_usd = float(du["cost_usd"])
         pu = {
             "input": du["input"],
             "output": du["output"],
@@ -725,6 +731,7 @@ def load_ask_run_rounds(run_dir: Path, seat: str, include_content: bool, round_o
             "total": du["total"],
             "has_tokens": du["has_tokens"],
             "cost_usd": du["cost_usd"],
+            "estimated_usd": est_usd,
         }
         _add_usage(total_usage, pu)
 
@@ -774,6 +781,7 @@ def load_ask_run_rounds(run_dir: Path, seat: str, include_content: bool, round_o
             "tokens": {"input": pu["input"], "output": pu["output"], "cache_read": pu["cache_read"], "total": pu["total"]},
             "has_tokens": pu["has_tokens"],
             "cost_usd": pu["cost_usd"],
+            "estimated_usd": pu.get("estimated_usd"),
             "proposal": prop_t,
             "verdict": verdict,
             "warning": warn,
@@ -1021,6 +1029,7 @@ def load_roundtable(rt_dir: Path, include_content: bool) -> dict | None:
             "tokens": {"input": p_usage["input"], "output": p_usage["output"], "cache_read": p_usage["cache_read"], "total": p_usage["total"]},
             "has_tokens": p_usage["has_tokens"],
             "cost_usd": p_usage["cost_usd"],
+            "estimated_usd": p_usage.get("estimated_usd"),
             "proposal": (res_seat.get("proposal") if res_seat else None) or p_proposal,
             "verdict": p_verdict,
             "error": (res_seat.get("error") if res_seat else None) or p_error,
@@ -1092,6 +1101,8 @@ def load_roundtable(rt_dir: Path, include_content: bool) -> dict | None:
         "tokens": {"input": total_usage["input"], "output": total_usage["output"], "cache_read": total_usage["cache_read"], "total": total_usage["total"]},
         "has_cost": total_usage["cost_usd"] is not None,
         "cost_usd": total_usage["cost_usd"] or 0.0,
+        "has_estimated_cost": total_usage.get("estimated_usd") is not None,
+        "estimated_usd": total_usage.get("estimated_usd") or 0.0,
         "cost_reported_seats": cost_reported_seats,
         "participants_count": len(participants),
         "participants": participants,
@@ -1361,6 +1372,8 @@ def load_council_room(council_home: Path, room_dir: Path, include_content: bool)
         "tokens": {"input": total_usage["input"], "output": total_usage["output"], "cache_read": total_usage["cache_read"], "total": total_usage["total"]},
         "has_cost": total_usage["cost_usd"] is not None,
         "cost_usd": total_usage["cost_usd"] or 0.0,
+        "has_estimated_cost": total_usage.get("estimated_usd") is not None,
+        "estimated_usd": total_usage.get("estimated_usd") or 0.0,
         "cost_reported_seats": cost_reported_seats,
         "participants_count": len(participants),
         "participants": participants,
@@ -1415,6 +1428,7 @@ def list_council_sessions(home: Path) -> dict:
             "active_agents": sum(len(s.get("working") or []) for s in sessions),
             "total_tokens": sum(int((s.get("tokens") or {}).get("total") or 0) for s in sessions),
             "total_cost_usd": sum(float(s.get("cost_usd") or 0.0) for s in sessions),
+            "total_estimated_usd": round(sum(float(s.get("estimated_usd") or 0.0) for s in sessions), 6),
             "cost_reported_seats": sum(int(s.get("cost_reported_seats") or 0) for s in sessions),
             "total_participants": sum(int(s.get("participants_count") or 0) for s in sessions),
         },

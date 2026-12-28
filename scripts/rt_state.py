@@ -410,6 +410,91 @@ def normalize_usage(provider: str, usage: dict | None, cost_opt: float | None = 
     return out
 
 
+DEFAULT_PRICING_PATH = Path.home() / ".council" / "pricing.json"
+DEFAULT_MODEL_PRICING: dict[str, dict] = {
+    "models": {
+        "gemini-4-neon": {"input": 3.00, "cache_read": 0.15, "output": 15.00},
+        "gemini-4-carbon": {"input": 4.00, "cache_read": 0.20, "output": 20.00},
+        "gemini-helium": {"input": 1.50, "cache_read": 0.075, "output": 7.50},
+        "gemini-4-hydrogen": {"input": 1.50, "cache_read": 0.075, "output": 7.50},
+        "gemini-2.5-pro": {"input": 1.25, "cache_read": 0.125, "output": 10.00},
+        "gemini-2.5-flash": {"input": 0.30, "cache_read": 0.03, "output": 2.50},
+        "gpt-6.3-astra": {"input": 8.00, "cache_read": 0.40, "output": 40.00},
+        "gpt-5.3-codex": {"input": 1.75, "cache_read": 0.175, "output": 14.00},
+        "gpt-5.2-codex": {"input": 1.75, "cache_read": 0.175, "output": 14.00},
+        "gpt-5.2": {"input": 1.75, "cache_read": 0.175, "output": 14.00},
+        "glm-5.4": {"input": 1.40, "cache_read": 0.26, "output": 4.40},
+    },
+    "providers": {
+        "gemini": {"input": 3.00, "cache_read": 0.15, "output": 15.00},
+        "codex": {"input": 8.00, "cache_read": 0.40, "output": 40.00},
+        "claude": {"input": 1.40, "cache_read": 0.26, "output": 4.40},
+    },
+}
+
+
+def load_pricing_table(path: Path | None = None) -> dict:
+    """Load built-in model/provider per-1M token rates merged with ~/.council/pricing.json overrides."""
+    merged = {
+        "models": {k.lower(): dict(v) for k, v in DEFAULT_MODEL_PRICING["models"].items()},
+        "providers": {k.lower(): dict(v) for k, v in DEFAULT_MODEL_PRICING["providers"].items()},
+    }
+    p = path or DEFAULT_PRICING_PATH
+    if isinstance(p, Path) and p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, dict):
+            for section in ("models", "providers"):
+                sub = raw.get(section)
+                if isinstance(sub, dict):
+                    for k, v in sub.items():
+                        if isinstance(v, dict):
+                            merged[section][str(k).strip().lower()] = dict(v)
+    return merged
+
+
+def lookup_model_pricing(provider: str, model: str | None, table: dict | None = None) -> dict | None:
+    """Find best matching per-1M token pricing for (provider, model) using exact or prefix match."""
+    tbl = table or load_pricing_table()
+    models = tbl.get("models") or {}
+    if model:
+        candidates = [part.strip().lower() for part in str(model).split(",") if part.strip()]
+        for cand in candidates:
+            if cand in models:
+                return models[cand]
+            # Longest prefix match (e.g. 'gemini-4-neon-high' -> 'gemini-4-neon')
+            matches = [k for k in models if cand.startswith(k)]
+            if matches:
+                best = max(matches, key=len)
+                return models[best]
+    prov = (provider or "").strip().lower()
+    return (tbl.get("providers") or {}).get(prov)
+
+
+def estimate_usage_usd(
+    provider: str,
+    model: str | None,
+    usage_delta: dict | None,
+    table: dict | None = None,
+) -> float | None:
+    """Estimate USD spend from deduplicated (uncached_input, cache_read, output) tokens."""
+    if not isinstance(usage_delta, dict) or not usage_delta.get("has_tokens", True):
+        return None
+    rate = lookup_model_pricing(provider, model, table)
+    if not isinstance(rate, dict):
+        return None
+    unc = float(usage_delta.get("uncached_input") or 0)
+    cread = float(usage_delta.get("cache_read") or 0)
+    outp = float(usage_delta.get("output") or 0)
+    in_r = float(rate.get("input") or 0.0)
+    cache_r = float(rate.get("cache_read") or 0.0)
+    out_r = float(rate.get("output") or 0.0)
+    est = (unc * in_r + cread * cache_r + outp * out_r) / 1_000_000.0
+    return round(est, 6)
+
+
 def apply_usage_delta(
     provider: str,
     nu: dict,
@@ -458,9 +543,13 @@ def apply_usage_delta(
     return out
 
 
-def compute_cost_summary(spec: dict, history: list[dict]) -> dict:
-    """Track metered USD and deduplicated non-cache budget tokens across cumulative CLI sessions."""
+def compute_cost_summary(spec: dict, history: list[dict], pricing_table: dict | None = None) -> dict:
+    """Track metered USD, model-rate estimated USD, and deduplicated non-cache budget tokens."""
+    pricing = pricing_table or load_pricing_table()
     metered_by_seat: dict[str, float] = {}
+    estimated_by_seat: dict[str, float] = {}
+    estimated_by_provider: dict[str, float] = {}
+    seat_spec_models = {s["id"]: s.get("model") for s in (spec.get("seats") or []) if isinstance(s, dict)}
     cum_tracker: dict[object, dict] = {}
     tokens_by_provider: dict[str, dict[str, int]] = {}
     tokens_by_seat: dict[str, dict[str, int]] = {}
@@ -503,10 +592,19 @@ def compute_cost_summary(spec: dict, history: list[dict]) -> dict:
             if delta_cost is not None:
                 metered_by_seat[sid] = round(metered_by_seat.get(sid, 0.0) + float(delta_cost), 6)
 
+            eff_mod = r.get("model") or seat_spec_models.get(sid)
+            est_cost = estimate_usage_usd(prov, eff_mod, du, pricing)
+            if est_cost is None and delta_cost is not None:
+                est_cost = float(delta_cost)
+            if est_cost is not None:
+                estimated_by_seat[sid] = round(estimated_by_seat.get(sid, 0.0) + est_cost, 6)
+                estimated_by_provider[prov] = round(estimated_by_provider.get(prov, 0.0) + est_cost, 6)
+
     metered_seats = sorted(metered_by_seat.keys())
     unpriced_seats = [s["id"] for s in spec["seats"] if s["id"] not in metered_by_seat]
     total_budget_tokens = sum(budget_tokens_by_seat.values())
     metered_usd = round(sum(metered_by_seat.values()), 6)
+    estimated_usd = round(sum(estimated_by_seat.values()), 6)
     exceeded_seats = []
     if spec.get("max_tokens_per_seat") is not None:
         cap = int(spec["max_tokens_per_seat"])
@@ -516,6 +614,9 @@ def compute_cost_summary(spec: dict, history: list[dict]) -> dict:
         "metered_usd": metered_usd,
         "metered_by_seat": metered_by_seat,
         "metered_seats": metered_seats,
+        "estimated_usd": estimated_usd,
+        "estimated_by_seat": estimated_by_seat,
+        "estimated_by_provider": estimated_by_provider,
         "unpriced_seats": unpriced_seats,
         "tokens_by_provider": tokens_by_provider,
         "tokens_by_seat": tokens_by_seat,
@@ -983,6 +1084,12 @@ def render_report(
         f"- **Metered USD:** `${cost.get('metered_usd', 0.0):.6f}`"
         + (f" / cap `${budget['cap_usd']:.2f}`" if budget.get("cap_usd") is not None else "")
         + f" (seats: {', '.join(cost.get('metered_seats') or []) or 'none'})",
+        f"- **Estimated Model-Rate USD:** `${cost.get('estimated_usd', 0.0):.4f}`"
+        + (
+            " (" + ", ".join(f"{k}: `${v:.4f}`" for k, v in sorted((cost.get("estimated_by_provider") or {}).items())) + ")"
+            if cost.get("estimated_by_provider")
+            else ""
+        ),
         f"- **Unpriced Seats:** {', '.join(cost.get('unpriced_seats') or []) or 'none'}",
         f"- **Budget Tokens (`uncached input + output`):** {cost.get('total_budget_tokens', 0):,}"
         + (f" / cap `{budget['cap_tokens']:,}`" if budget.get("cap_tokens") is not None else ""),

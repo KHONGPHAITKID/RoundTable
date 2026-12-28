@@ -277,6 +277,9 @@ class RoundtableUiTests(unittest.TestCase):
         self.assertEqual(cdx_p["tokens"]["input"], 800)
         self.assertEqual(cdx_p["tokens"]["output"], 90)
         self.assertEqual(cdx_p["rounds"][1]["tokens"]["input"], 300)
+        self.assertGreater(det["estimated_usd"], 0.0)
+        self.assertGreater(gem_p["estimated_usd"], 0.0)
+        self.assertGreater(cdx_p["estimated_usd"], 0.0)
 
 
 if __name__ == "__main__":

@@ -1945,6 +1945,63 @@ class RoundtableTests(unittest.TestCase):
         )
         self.assertEqual(v_sum["total_budget_tokens"], 195)
 
+    def test_35_model_rate_estimated_usd_and_custom_pricing_override(self) -> None:
+        import rt_state
+
+        # Built-in prefix pricing matches gemini-4-neon-high, gpt-6.3-astra, and glm-5.4 accurately
+        est_gem = rt_state.estimate_usage_usd(
+            "gemini",
+            "gemini-4-neon-high",
+            {"uncached_input": 1_000_000, "cache_read": 2_000_000, "output": 100_000, "has_tokens": True},
+        )
+        # 1M * $3.00 + 2M * $0.15 + 0.1M * $15.00 = 3.00 + 0.30 + 1.50 = $4.80
+        self.assertAlmostEqual(est_gem, 4.80, places=6)
+
+        est_cdx = rt_state.estimate_usage_usd(
+            "codex",
+            "gpt-6.3-astra",
+            {"uncached_input": 500_000, "cache_read": 1_000_000, "output": 50_000, "has_tokens": True},
+        )
+        # 0.5M * $8.00 + 1M * $0.40 + 0.05M * $40.00 = 4.00 + 0.40 + 2.00 = $6.40
+        self.assertAlmostEqual(est_cdx, 6.40, places=6)
+
+        # Custom pricing file overrides defaults cleanly
+        custom_p = self.tmp / "custom-pricing.json"
+        custom_p.write_text(json.dumps({"models": {"gpt-6.3-astra": {"input": 10.0, "cache_read": 1.0, "output": 50.0}}}), encoding="utf-8")
+        tbl = rt_state.load_pricing_table(custom_p)
+        est_custom = rt_state.estimate_usage_usd(
+            "codex",
+            "gpt-6.3-astra",
+            {"uncached_input": 100_000, "cache_read": 100_000, "output": 10_000, "has_tokens": True},
+            table=tbl,
+        )
+        # 0.1*10 + 0.1*1 + 0.01*50 = 1.0 + 0.1 + 0.5 = $1.60
+        self.assertAlmostEqual(est_custom, 1.60, places=6)
+
+        spec = roundtable.validate_spec({
+            "topic": "Estimated USD",
+            "problem": "Check estimated USD across mixed panel.",
+            "cwd": str(self.cwd),
+            "seats": [
+                {"id": "gem", "role": "Arch", "provider": "gemini", "model": "gemini-4-neon-high"},
+                {"id": "cdx", "role": "Skeptic", "provider": "codex", "model": "gpt-6.3-astra"},
+            ],
+        }, None, None)
+        cs = rt_state.compute_cost_summary(
+            spec,
+            [{
+                "round": 1,
+                "seats": {
+                    "gem": {"ok": True, "provider": "gemini", "model": "gemini-4-neon-high", "run_dir": "/tmp/g/a1", "usage": {"input_tokens": 1_000_000, "cache_read_tokens": 2_000_000, "output_tokens": 100_000}},
+                    "cdx": {"ok": True, "provider": "codex", "model": "gpt-6.3-astra", "run_dir": "/tmp/c/a1", "usage": {"input_tokens": 1_500_000, "cached_input_tokens": 1_000_000, "output_tokens": 50_000}},
+                },
+            }],
+            pricing_table=rt_state.load_pricing_table(self.tmp / "nonexistent.json"),
+        )
+        self.assertAlmostEqual(cs["estimated_by_seat"]["gem"], 4.80, places=4)
+        self.assertAlmostEqual(cs["estimated_by_seat"]["cdx"], 6.40, places=4)
+        self.assertAlmostEqual(cs["estimated_usd"], 11.20, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()
